@@ -2937,7 +2937,8 @@ mod tests {
     #[test]
     fn request_logging_daily_usage_aggregation_and_timeseries() {
         let store = Storage::open_in_memory().expect("open in-memory storage");
-        let now = Utc::now();
+        let now =
+            DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).expect("valid micros");
 
         let key_secret = "ur_live_billing_test_key_0001";
         let key_policy = ApiKeyPolicy::new_from_secret("Billing Test", key_secret);

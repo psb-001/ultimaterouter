@@ -14,7 +14,9 @@ all-features = false
 [advisories]
 yanked = "warn"
 unmaintained = "workspace"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is used across the workspace and rune; migration to jiff/time tracked separately" },
+]
 
 [licenses]
 confidence-threshold = 0.8
