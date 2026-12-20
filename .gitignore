@@ -1,0 +1,40 @@
+# Rust / Cargo build outputs
+target/
+Cargo.lock.bak
+
+# Local SQLite databases & WAL sidecars
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite*
+
+# Secrets, encryption keys & environment files
+.master.key
+*.master.key
+.env
+.env.*
+!.env.example
+
+# Packaging, release & macOS bundle artifacts
+dist/
+*.app/
+*.dmg
+*.icns
+*.iconset/
+
+# Node / JS tooling (optional CUSTOM_ROUTER_PATH / console checks)
+node_modules/
+
+# Logs, agent backups & scratch files
+*.log
+*.ur.bak
+tmp/
+
+# OS & editor artifacts
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.swo
+*~

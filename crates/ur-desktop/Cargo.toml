@@ -1,0 +1,36 @@
+[package]
+name = "ur-desktop"
+description = "Native GPU-rendered Rune desktop studio for Ultimate Router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "ur-desktop"
+path = "src/main.rs"
+
+[dependencies]
+ur-core = { workspace = true }
+ur-providers = { workspace = true }
+ur-storage = { workspace = true }
+ur-translators = { workspace = true }
+ur-routing = { workspace = true }
+ur-agents = { workspace = true }
+ur-gateway = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-theme-opencode = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+dirs = { workspace = true }

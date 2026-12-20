@@ -1,0 +1,26 @@
+[package]
+name = "ur-translators"
+description = "Bidirectional 14-format LLM protocol translator, stateful SSE/NDJSON streaming, 17-format thinking emitter, token savers, and PII vault for Ultimate Router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ur-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }

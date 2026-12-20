@@ -1,0 +1,143 @@
+name: Provider Request
+description: Request adding a new AI provider to Ultimate Router's built-in providers_catalog.json
+title: "[Provider]: "
+labels: ["provider-request", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to request a new built-in AI provider in `crates/ur-providers/data/providers_catalog.json`.
+        - First check whether the provider already exists via `ur providers search <name>` (we ship **574** built-in providers!).
+        - Want to add it yourself? See **Adding a New AI Provider** in [CONTRIBUTING.md](https://github.com/psb-001/ultimaterouter/blob/main/CONTRIBUTING.md#4-adding-a-new-ai-provider) — provider PRs are fast to review!
+
+  - type: input
+    id: provider_name
+    attributes:
+      label: Provider Name
+      description: Official display name of the AI provider.
+      placeholder: "e.g. Acme AI"
+    validations:
+      required: true
+
+  - type: input
+    id: provider_id
+    attributes:
+      label: Proposed Provider ID & Aliases
+      description: Canonical kebab-case `id` (and optional short aliases, comma-separated).
+      placeholder: "e.g. acme-ai (aliases: acme)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wire_format
+    attributes:
+      label: Wire Format
+      description: Primary upstream API wire protocol (`WireFormat` in `ur-core`).
+      options:
+        - openai-chat
+        - openai-responses
+        - anthropic-messages
+        - gemini
+        - gemini-cli
+        - vertex
+        - ollama
+        - codex
+        - antigravity
+        - kiro
+        - cursor
+        - clova
+        - web-session
+        - custom-json
+    validations:
+      required: true
+
+  - type: dropdown
+    id: auth_kind
+    attributes:
+      label: Authentication Type
+      description: How upstream requests authenticate (`AuthKind` in `ur-core`).
+      options:
+        - bearer
+        - api-key
+        - x-api-key
+        - oauth-pkce
+        - oauth-device-code
+        - web-cookie
+        - aws-sig-v4
+        - google-adc
+        - no-auth
+        - custom-header
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Provider Category
+      options:
+        - api-key
+        - oauth
+        - free
+        - free-tier
+        - local
+        - web-cookie
+        - search
+        - audio
+        - image
+        - video
+        - embedding
+        - cloud-agent
+        - upstream-proxy
+        - custom
+    validations:
+      required: true
+
+  - type: input
+    id: base_url
+    attributes:
+      label: Base URL (Inference Endpoint)
+      description: Full upstream chat/messages/inference endpoint URL.
+      placeholder: "e.g. https://api.acme.ai/v1/chat/completions"
+    validations:
+      required: true
+
+  - type: input
+    id: models_url
+    attributes:
+      label: Models List URL (Optional)
+      description: Endpoint returning available model IDs, if supported.
+      placeholder: "e.g. https://api.acme.ai/v1/models"
+    validations:
+      required: false
+
+  - type: input
+    id: docs_url
+    attributes:
+      label: API Documentation URL
+      description: Link to official API reference, authentication docs, and model list.
+      placeholder: "https://docs.acme.ai/api-reference"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Notable Models, Capabilities & Special Notes
+      description: List key model IDs, whether a free tier exists, required extra headers, reasoning/thinking parameter format, or OAuth endpoints (`auth_url`, `token_url`, `device_url`, scopes).
+      placeholder: |
+        - Default models: acme-coder-v2, acme-reasoner-v1
+        - Free tier: yes / no
+        - Capabilities: chat, streaming, tools, reasoning, vision
+        - Thinking param format / special headers (if any):
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I checked that this provider is not already in `providers_catalog.json` (via `ur providers search`).
+          required: true
+        - label: I am willing to submit a PR adding this provider to `crates/ur-providers/data/providers_catalog.json`.
+          required: false

@@ -1,0 +1,102 @@
+name: Bug Report
+description: Report a bug, crash, protocol translation issue, or routing defect in Ultimate Router
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **Ultimate Router**!
+        - **Security issues**: Do **not** open a public issue. Submit a private report via [GitHub Security Advisories](https://github.com/psb-001/ultimaterouter/security/advisories/new).
+        - **Secrets**: Always double-check that API keys, OAuth tokens, cookies, and private prompts are redacted before posting logs.
+
+  - type: input
+    id: version
+    attributes:
+      label: Ultimate Router Version
+      description: Output of `ur --version` or the git commit SHA if built from source.
+      placeholder: "e.g. ur 1.0.0 (or commit abc1234)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Windows (x86_64)
+        - Other (specify in context)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Crate / Component
+      description: Select the crate or surface closest to where the bug occurs.
+      options:
+        - ur-core (IR, Config, CCR Import, Thinking Parser, Pricing)
+        - ur-providers (574-Provider Catalog, OAuth PKCE/Device, Discovery)
+        - ur-storage (SQLite WAL, AES-256-GCM Encryption, FTS5 Archive)
+        - ur-translators (14 Wire Formats, SSE/NDJSON, Bridges, Token Savers, PII Vault)
+        - ur-routing (8-Step Engine, Rules, 22 Combos, 3-Layer Resilience)
+        - ur-agents (42 Coding Agents, Atomic .ur.bak Patchers, Presets, Statusline)
+        - ur-gateway (Axum Server, Executor, Management API, MCP / A2A)
+        - ur-cli (ur Binary & Daemon Lifecycle)
+        - ur-desktop (Native Rune GPU Desktop Studio)
+        - Embedded Kumo Web Console (/ui)
+        - Documentation / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear and concise summary of the bug.
+      placeholder: Describe the unexpected behavior or error.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps, model specifier, wire format, or config snippet needed to reproduce the issue.
+      placeholder: |
+        1. Start gateway with `ur serve`
+        2. Run `ur rules simulate "anthropic,claude-opus-4-6(high)"` or send request to `/v1/messages`
+        3. Observe error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Route Trace
+      description: Paste relevant redacted output from `ur status --json`, `ur logs`, `ur rules simulate`, or `RUST_LOG=debug ur serve`.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I searched existing issues and verified this bug has not already been reported.
+          required: true
+        - label: I verified all API keys, OAuth tokens, cookies, and sensitive prompts are redacted from this report.
+          required: true

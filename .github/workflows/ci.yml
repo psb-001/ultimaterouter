@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS full workspace
+            os: macos-latest
+            args: --workspace --all-targets
+          - label: Linux core & CLI
+            os: ubuntu-latest
+            args: --workspace --exclude ur-desktop --all-targets
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-${{ matrix.os }}
+
+      - name: Run Clippy
+        run: cargo clippy ${{ matrix.args }} -- -D warnings
+
+  test-macos:
+    name: Test (macOS full workspace)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-macos
+
+      - name: Run workspace test suite
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --workspace
+
+  test-linux-windows:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-latest
+          - label: Windows
+            os: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+
+      - name: Run core & CLI test suite
+        run: cargo test --workspace --exclude ur-desktop
+
+  assets-verify:
+    name: Verify Embedded Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate providers_catalog.json
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          catalog_path = Path("crates/ur-providers/data/providers_catalog.json")
+          with catalog_path.open("r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          if not isinstance(data, list):
+              sys.exit(f"Expected JSON array in {catalog_path}, got {type(data).__name__}")
+
+          seen = set()
+          duplicates = []
+          for idx, entry in enumerate(data):
+              if not isinstance(entry, dict):
+                  sys.exit(f"Entry #{idx} is not a JSON object")
+              pid = entry.get("id")
+              name = entry.get("name")
+              if not isinstance(pid, str) or not pid.strip():
+                  sys.exit(f"Entry #{idx} has missing or invalid 'id'")
+              if not isinstance(name, str) or not name.strip():
+                  sys.exit(f"Entry '{pid}' has missing or invalid 'name'")
+              if pid in seen:
+                  duplicates.append(pid)
+              seen.add(pid)
+
+          if duplicates:
+              sys.exit(f"Duplicate provider IDs found ({len(duplicates)}): {duplicates[:10]}")
+
+          if len(seen) < 570:
+              sys.exit(f"Expected at least 570 unique providers, found {len(seen)}")
+
+          print(f"OK: {catalog_path} — {len(seen)} unique providers (>= 570), 0 duplicate IDs.")
+          PY
+
+      - name: Syntax-check console.html inline scripts
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          html_path = Path("crates/ur-gateway/assets/console.html")
+          html = html_path.read_text(encoding="utf-8")
+
+          matches = list(
+              re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.DOTALL | re.IGNORECASE)
+          )
+          inline_scripts = [
+              (m.group(1), m.group(2))
+              for m in matches
+              if not re.search(r'\bsrc\s*=', m.group(1), re.IGNORECASE)
+          ]
+
+          if not inline_scripts:
+              sys.exit(f"No inline <script> blocks found in {html_path}")
+
+          for idx, (attrs, body) in enumerate(inline_scripts):
+              is_module = bool(re.search(r'\btype\s*=\s*["\']?module\b', attrs, re.IGNORECASE))
+              ext = ".mjs" if is_module else ".js"
+              with tempfile.NamedTemporaryFile(
+                  "w", suffix=ext, delete=False, encoding="utf-8"
+              ) as tf:
+                  tf.write(body)
+                  temp_path = tf.name
+              try:
+                  proc = subprocess.run(
+                      ["node", "--check", temp_path],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode != 0:
+                      print(f"FAIL: script[{idx}] ({ext}) failed node --check:", file=sys.stderr)
+                      print(proc.stderr, file=sys.stderr)
+                      sys.exit(proc.returncode)
+                  print(f"OK: script[{idx}] ({ext}, {len(body)} bytes) passed node --check.")
+              finally:
+                  os.unlink(temp_path)
+          PY

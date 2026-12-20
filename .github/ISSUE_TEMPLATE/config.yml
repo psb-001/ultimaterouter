@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Community Discussions & Q&A
+    url: https://github.com/psb-001/ultimaterouter/discussions
+    about: Ask usage questions, share routing rules & combo recipes, or discuss ideas with the community.
+  - name: Report a Security Vulnerability
+    url: https://github.com/psb-001/ultimaterouter/security/advisories/new
+    about: Privately disclose security vulnerabilities via GitHub Security Advisories (never open public issues).
+  - name: Architecture & Engineering Guide
+    url: https://github.com/psb-001/ultimaterouter/blob/main/ARCHITECTURE.md
+    about: Read the technical architecture, 8-step routing engine, protocol translation matrix, and Rune headless verification guide.

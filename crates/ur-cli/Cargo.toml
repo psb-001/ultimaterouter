@@ -1,0 +1,47 @@
+[package]
+name = "ur-cli"
+description = "Command-line interface, background gateway daemon manager, coding-agent launcher, and stdio MCP server for Ultimate Router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autobins = false
+
+[lib]
+name = "ur_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ur"
+path = "src/main.rs"
+
+[[bin]]
+name = "ultimaterouter"
+path = "src/bin/ultimaterouter.rs"
+
+[dependencies]
+ur-core = { workspace = true }
+ur-providers = { workspace = true }
+ur-storage = { workspace = true }
+ur-translators = { workspace = true }
+ur-routing = { workspace = true }
+ur-agents = { workspace = true }
+ur-gateway = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+which = { workspace = true }
+indexmap = { workspace = true }

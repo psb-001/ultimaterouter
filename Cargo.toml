@@ -1,0 +1,100 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ur-core",
+    "crates/ur-providers",
+    "crates/ur-storage",
+    "crates/ur-translators",
+    "crates/ur-routing",
+    "crates/ur-agents",
+    "crates/ur-gateway",
+    "crates/ur-cli",
+    "crates/ur-desktop",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/psb-001/ultimaterouter"
+readme = "README.md"
+keywords = ["ai", "llm", "router", "gateway", "claude-code"]
+categories = ["command-line-utilities", "network-programming", "web-programming"]
+
+[workspace.dependencies]
+# Internal workspace crates
+ur-core = { path = "crates/ur-core" }
+ur-providers = { path = "crates/ur-providers" }
+ur-storage = { path = "crates/ur-storage" }
+ur-translators = { path = "crates/ur-translators" }
+ur-routing = { path = "crates/ur-routing" }
+ur-agents = { path = "crates/ur-agents" }
+ur-gateway = { path = "crates/ur-gateway" }
+
+# Rune native GPU UI framework (pinned dev rev from GitHub)
+rune = { git = "https://github.com/anomalyco/rune", rev = "e0d68960c0a92b079bb8a74e5a3e6f91f36f2c74" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e0d68960c0a92b079bb8a74e5a3e6f91f36f2c74", default-features = false, features = [
+    "shell-layout",
+    "table",
+    "chart",
+    "ansi-log",
+    "code-editor",
+    "menu",
+    "extra-widgets",
+    "syntax",
+] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "e0d68960c0a92b079bb8a74e5a3e6f91f36f2c74" }
+
+# Async & HTTP
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+axum = { version = "0.8", features = ["json", "macros", "query"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli"] }
+http = "1"
+bytes = "1"
+futures = "0.3"
+url = "2"
+
+# Serialization & data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+
+# Storage & Crypto
+rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+hex = "0.4"
+
+# CLI, Logging & System
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+dirs = "6"
+parking_lot = "0.12"
+which = "7"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+codegen-units = 32
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+codegen-units = 16
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,24 @@
+[package]
+name = "ur-routing"
+description = "Scenario routing, 22-strategy combo orchestration, 3-layer fault isolation, multi-account quota rotation, and rule engine for Ultimate Router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ur-core = { workspace = true }
+ur-providers = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,69 @@
+name: Feature Request
+description: Propose a new capability, combo strategy, wire protocol enhancement, coding agent integration, or studio workflow
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **Ultimate Router**? If you want to request a new AI provider entry, please use the **Provider Request** template instead.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Core / Config / CCR Parity (ur-core)
+        - Providers & OAuth Flows (ur-providers)
+        - Storage, Encryption & Context Archive (ur-storage)
+        - Wire Translators, Thinking, Token Savers & PII Vault (ur-translators)
+        - Routing Engine, Rules, Combos & Resilience (ur-routing)
+        - Coding Agents, Auto-Patchers & Mode Packs (ur-agents)
+        - Gateway Runtime, ToolHub MCP & A2A (ur-gateway)
+        - CLI & Daemon UX (ur-cli)
+        - Native Rune GPU Desktop Studio (ur-desktop)
+        - Embedded Kumo Web Console (/ui)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What workflow, friction, or routing limitation are you trying to solve?
+      placeholder: "I'm routing Claude Code and Codex across multiple providers, and currently..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal behavior, CLI syntax, config schema, API endpoint, or UI interaction.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds, existing rules/combos, or alternative designs you evaluated.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Links to protocol specs, screenshots, mockups, or related issues.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in submitting a PR to implement this feature.
+          required: false
