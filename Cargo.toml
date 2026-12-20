@@ -66,10 +66,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
 
 # Storage & Crypto
-rusqlite = { version = "0.41", features = ["bundled", "modern_sqlite"] }
-aes-gcm = "0.10"
+rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+aes-gcm = "0.11"
 sha2 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.10"
 hex = "0.4"
 
@@ -81,7 +81,7 @@ thiserror = "2"
 anyhow = "1"
 dirs = "7"
 parking_lot = "0.13"
-which = "7"
+which = "8"
 
 [profile.dev]
 debug = "line-tables-only"
