@@ -80,7 +80,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 thiserror = "2"
 anyhow = "1"
 dirs = "6"
-parking_lot = "0.12"
+parking_lot = "0.13"
 which = "7"
 
 [profile.dev]
