@@ -11,7 +11,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use ur_core::{UrError, UrResult};
 

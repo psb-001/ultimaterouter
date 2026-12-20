@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Value, json};
 use ur_agents::{
     AgentCategory, StatuslineOptions, all_agents, apply_agent_config, apply_preset_to_config,
