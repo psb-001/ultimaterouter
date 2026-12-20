@@ -50,7 +50,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 axum = { version = "0.8", features = ["json", "macros", "query"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "limit"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli"] }
 http = "1"
 bytes = "1"
