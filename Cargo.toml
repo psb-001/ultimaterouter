@@ -68,7 +68,7 @@ regex = "1"
 # Storage & Crypto
 rusqlite = { version = "0.41", features = ["bundled", "modern_sqlite"] }
 aes-gcm = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 base64 = "0.22"
 rand = "0.9"
 hex = "0.4"
