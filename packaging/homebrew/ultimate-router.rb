@@ -26,24 +26,24 @@ class UltimateRouter < Formula
   on_macos do
     on_arm do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FOR_AARCH64_APPLE_DARWIN"
+      sha256 "0bcaba5f8a5bb834e8b556979762502b913b199dfa496f2d9519f5dc4d87d81a"
     end
 
     on_intel do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FOR_X86_64_APPLE_DARWIN"
+      sha256 "32561e9cd45183d4705f54cf514c4ca56cd443437fd018e99265f5327ca31a64"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FOR_AARCH64_UNKNOWN_LINUX_GNU"
+      sha256 "292372d2782b3de7b83a200698d27e8291b326222666d9a27631dac5e72a1cc3"
     end
 
     on_intel do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_FOR_X86_64_UNKNOWN_LINUX_GNU"
+      sha256 "ffb5cb5e1d5e93b0a737571f9259f17eda4da75d868dd68212e574d4c579c350"
     end
   end
 
