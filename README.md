@@ -69,7 +69,7 @@ AI engineering workflows now span dozens of model providers, incompatible wire p
 | Dimension | `claude-code-router` | `9router` | `OmniRoute` | **Ultimate Router (`ur`)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Runtime & Quality** | Node.js / TypeScript | Node.js / Next.js | Node.js / TypeScript | **Pure Rust (Edition 2024)** · 9 crates · 0 runtime deps · `160/160` tests, 0 warnings |
-| **Provider Catalog & Auth** | Custom JSON providers | Broad OAuth & API catalog | Multi-provider catalog | **574 unique providers** · **5,540 model IDs** · **41 OAuth PKCE/Device-Code flows** · **236 free-tier providers** |
+| **Provider Catalog & Auth** | Custom JSON providers | Broad OAuth & API catalog | Multi-provider catalog | **574 unique providers** · **5,540 model IDs** · OAuth metadata for supported sign-in methods · **236 free-tier providers** |
 | **Protocols & Thinking** | Anthropic / OpenAI / transformers | Multi-format translation | Multi-format routing | **14 bidirectional wire formats** via Canonical IR + **17 thinking output formats** + empty-stream failover |
 | **Combos & Orchestration** | Scenario routing & JS hooks | Failover & round-robin | Smart routing & Mode Packs | **22 combo strategies** (incl. parallel `fusion` panel+judge, `pipeline`, `cache-optimized`, `context-relay`) + 4 account policies |
 | **Fault Isolation** | Basic upstream retries | Account cooldowns | Circuit & fallback logic | **3-layer resilience**: Provider Circuit Breaker → Account Exponential/`Retry-After` Cooldown → `(account, model)` Lockout |
@@ -93,7 +93,7 @@ Every studio surface in `ur-desktop` is rendered natively on the GPU via **Rune*
       </picture>
       <br />
       <strong>574 Providers &amp; OAuth Vault</strong><br />
-      <sub>O(1)-indexed catalog across 5,540 model IDs, 236 free-tier providers, 41 RFC 7636 PKCE / RFC 8628 Device-Code OAuth flows, live upstream probes, and custom OpenAI/Anthropic nodes.</sub>
+      <sub>O(1)-indexed catalog across 5,540 model IDs, 236 free-tier providers, browser and device-code sign-in where supported, live upstream probes, and custom OpenAI/Anthropic nodes.</sub>
     </td>
     <td width="50%" valign="top">
       <img alt="8-Step Routing Studio & Live Route Simulator" src="docs/assets/screenshots/routing-dark.png" width="100%">
@@ -242,6 +242,10 @@ cargo run -p ur-desktop
 cargo run -p ur-desktop -- --scene overview
 ```
 
+In the desktop app, open **Providers** to connect an account. Choose browser or device-code sign-in where offered, or enter the provider's API key. Then open **Agents**, pick a coding agent, provider, and model, and save the setup. You can reuse the same connection for other agents without signing in again.
+
+The router checks for a live model list after connecting. Use **Refresh models** in Agents to check again. Providers without a compatible listing endpoint use catalog suggestions; unrestricted accounts also accept a model ID you enter. Explicit model allowlists are never replaced by discovery.
+
 > **Tip:** Swap `--scene overview` for `providers`, `routing`, `combos`, `agents`, `fusion`, `logs`, `usage`, `keys`, `settings`, or `palette` — or capture deterministic Retina PNGs via `--snap out.png --theme dark --size 1440x900 --scale 2`.
 
 ---
@@ -362,7 +366,7 @@ flowchart LR
     end
 
     subgraph Data["Local-First State & Catalog"]
-        Prov["ur-providers (574 Providers · 5,540 Models · 41 OAuth)"]
+        Prov["ur-providers (574 Providers · 5,540 Models · OAuth metadata)"]
         DB["ur-storage (SQLite WAL · AES-256-GCM · FTS5)"]
     end
 
@@ -392,7 +396,7 @@ Strict unidirectional layering separates protocol codecs, routing algorithms, cr
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | **`ur-core`** | [`crates/ur-core`](crates/ur-core) | Canonical IR, 14 `WireFormat`s, `UltimateConfig` + `${ENV}` interpolation, CCR v1/v2/v3 importer, thinking suffix parser, token estimator, pricing table, and telemetry events. |
-| **`ur-providers`** | [`crates/ur-providers`](crates/ur-providers) | Embedded O(1) catalog of **574 providers & 5,540 models**, **41 OAuth PKCE/Device-Code flows**, dynamic custom nodes, live upstream health prober, and local env/Ollama/LM Studio discovery. |
+| **`ur-providers`** | [`crates/ur-providers`](crates/ur-providers) | Embedded O(1) catalog of **574 providers & 5,540 models**, OAuth PKCE/device-code helpers, dynamic custom nodes, live upstream health prober, and local env/Ollama/LM Studio discovery. |
 | **`ur-storage`** | [`crates/ur-storage`](crates/ur-storage) | Embedded SQLite WAL persistence, idempotent migrations, **AES-256-GCM** `SecretCipher`, SHA-256 client API keys, optimistic config revision locking, daily usage rollups, and **FTS5 BM25 Context Archive**. |
 | **`ur-translators`** | [`crates/ur-translators`](crates/ur-translators) | Bidirectional codecs for 14 wire formats, stateful `SseStreamTranslator` (SSE/NDJSON + `sse-terminal`), **17-format thinking emitter**, CCR bridges (`ThinkingSignatureCache`, 4-marker `cache_control`, image hoisting), **6 token savers**, and streaming `PiiVault`. |
 | **`ur-routing`** | [`crates/ur-routing`](crates/ur-routing) | 8-step explainable `RoutingEngine` with zero-side-effect `simulate()`, `Router.rules[]` + sandboxed script engine + `CUSTOM_ROUTER_PATH` bridge, **22 `ComboStrategy` resolvers**, 4 account policies, and 3-layer `ResilienceTracker`. |
@@ -421,7 +425,7 @@ Both `ur` and `ultimaterouter` expose the full command suite (verified from [`cr
 | **Providers & Auth** | `ur providers list [--category C] [--free] [--configured]` | Browse the 574-provider catalog or filter configured accounts. |
 | | `ur providers search <query>` · `ur providers info <id>` | Search providers/models or inspect wire format, OAuth metadata, and capabilities. |
 | | `ur providers add <id> [--api-key K] [--base-url U] [--models M]` | Store an AES-256-GCM encrypted provider account or custom OpenAI/Anthropic node. |
-| | `ur providers oauth <id> [--device] [--poll]` | Run RFC 7636 PKCE or RFC 8628 Device-Code OAuth for any of the 41 OAuth providers. |
+| | `ur providers oauth <id> [--device] [--poll]` | Print a PKCE authorization URL or start device-code sign-in; `--poll` completes and saves a compatible device-code account. For browser sign-in that saves the account, use the desktop Providers screen. |
 | | `ur providers discover [--import] [--no-probe]` | Detect local API key env vars and running Ollama / LM Studio instances. |
 | | `ur providers test <account_id>` · `ur providers remove <id>` | Probe live upstream connectivity & model discovery, or remove an account. |
 | **Routing & Combos** | `ur models list [--provider P] [--search S]` · `ur models scenarios` | Browse 5,540 model IDs and inspect CCR automatic scenario assignments. |
@@ -489,7 +493,7 @@ Ultimate Router stands on the shoulders of extraordinary open-source projects an
 
 ## License
 
-Released under the **[MIT License](LICENSE)** — Copyright © 2026 Prathamesh Bhujbal and Ultimate Router Contributors.
+Released under the **[MIT License](LICENSE)** — Copyright © 2026 Prathamesh Bhujbal and Ultimate Router Contributors. See the [provider icon credits](crates/ur-providers/data/PROVIDER-ICONS.md) for bundled marks.
 
 <br />
 

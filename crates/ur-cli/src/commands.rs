@@ -30,8 +30,8 @@ use ur_core::{
     WireFormat, db_path, estimate_text_tokens, import_ccr_config, lookup_model_pricing,
 };
 use ur_providers::{
-    DynamicProviderRegistry, LocalCredentialDiscovery, ProviderRegistry, ProviderSpec,
-    apply_token_to_account, build_pkce_authorize_url, default_redirect_uri,
+    DynamicProviderRegistry, LocalCredentialDiscovery, OAuthLoginFlow, ProviderRegistry,
+    ProviderSpec, apply_token_to_account, build_pkce_authorize_url, default_redirect_uri,
     infer_custom_provider_spec, poll_device_code_token, start_device_code_flow,
     test_provider_connection,
 };
@@ -1311,7 +1311,7 @@ async fn cmd_providers(command: ProvidersCommand) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("provider '{provider_id}' not found in catalog"))?;
 
             let use_device = (device && spec.supports_device_code())
-                || (!spec.supports_oauth_pkce() && spec.supports_device_code());
+                || OAuthLoginFlow::for_provider(spec).is_some_and(OAuthLoginFlow::uses_polling);
 
             if use_device {
                 let client = reqwest::Client::builder()
@@ -1319,12 +1319,11 @@ async fn cmd_providers(command: ProvidersCommand) -> Result<()> {
                     .user_agent(format!("ultimate-router/{}", env!("CARGO_PKG_VERSION")))
                     .build()?;
                 let device_resp = start_device_code_flow(&client, spec).await?;
-                println!(
-                    "OAuth 2.0 Device Authorization (RFC 8628) — {} ({})",
-                    spec.name, spec.id
-                );
+                println!("Browser sign-in with polling — {} ({})", spec.name, spec.id);
                 println!("  Verification URL : {}", device_resp.verification_uri);
-                println!("  User Code        : {}", device_resp.user_code);
+                if !device_resp.user_code.is_empty() {
+                    println!("  User Code        : {}", device_resp.user_code);
+                }
                 if let Some(ref complete) = device_resp.verification_uri_complete {
                     println!("  Direct URL       : {complete}");
                 }

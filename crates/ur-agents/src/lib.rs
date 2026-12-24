@@ -23,7 +23,7 @@ pub use catalog::{
 };
 pub use detect::{
     DetectedAgent, default_gateway_base_url, detect_agent, detect_agent_in_home,
-    detect_installed_agents, detect_installed_agents_for_gateway, expand_tilde_path,
+    detect_installed_agents, detect_installed_agents_for_gateway, detect_pi_router_model, expand_tilde_path,
     inspect_config_for_router, resolve_agent_config_path,
 };
 pub use patcher::{
@@ -366,6 +366,47 @@ mod tests {
         assert!(generate_agent_snippet("nope", "http://127.0.0.1:3456", "k", None).is_err());
     }
 
+    #[test]
+    fn pi_snippet_selects_saved_model_and_detection_reads_it_from_models_json() {
+        let home = TempHome::new("pi-model");
+        let gateway = "http://127.0.0.1:3456";
+        let target = "workbuddy/kimi-k3.2-flash";
+        let patch = apply_agent_config_in_home(
+            "pi",
+            gateway,
+            "sk-ur-pi",
+            Some(target),
+            false,
+            home.path(),
+        )
+        .expect("patch pi models.json");
+
+        let snippet = generate_agent_snippet("pi", gateway, "sk-ur-pi", Some(target))
+            .expect("generate pi snippet");
+        assert_eq!(
+            snippet.launch_command.as_deref(),
+            Some("pi --provider ultimate-router --model 'workbuddy/kimi-k3.2-flash'")
+        );
+        assert!(snippet.config_preview.contains(target));
+
+        let detected =
+            detect_agent_in_home(find_agent("pi").unwrap(), home.path(), gateway, false);
+        assert!(!detected.installed, "writing models.json must not mark Pi installed");
+        assert!(detected.pointed_at_router);
+        assert_eq!(
+            detected
+                .config_path
+                .as_deref()
+                .and_then(|path| detect_pi_router_model(path, gateway))
+                .as_deref(),
+            Some(target)
+        );
+        assert_eq!(
+            detect_pi_router_model(&patch.target_path, gateway).as_deref(),
+            Some(target)
+        );
+    }
+
     // ── 3. Dry-Run, Temp-Dir Patching, Backup & Restore Tests ──────────────────
 
     #[test]
@@ -389,6 +430,57 @@ mod tests {
         assert!(!backup_path_for(&res.target_path).exists());
         assert!(res.new_content.contains("ANTHROPIC_BASE_URL"));
         assert!(res.new_content.contains("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn opencode_updates_native_jsonc_without_losing_existing_models_or_comments() {
+        let home = TempHome::new("opencode-jsonc");
+        let path = home.path().join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{
+  // Keep this user setting.
+  "username": "developer",
+  "providers": {
+    "another-provider": { "models": { "coder": { "name": "Coder" } } },
+  },
+}
+"#;
+        fs::write(&path, original).unwrap();
+        let apply = |model, dry_run| {
+            apply_agent_config_in_home(
+                "opencode",
+                "http://127.0.0.1:8456",
+                "local-test-key",
+                Some(model),
+                dry_run,
+                home.path(),
+            )
+            .unwrap()
+        };
+        let first = apply("openrouter/qwen/coder", true);
+        assert_eq!(first.target_path, path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let first = apply("openrouter/qwen/coder", false);
+        assert_eq!(
+            fs::read_to_string(first.backup_path.unwrap()).unwrap(),
+            original
+        );
+        let second = apply("ollama/local-coder", false);
+        assert!(!path.with_extension("json").exists());
+        assert!(second.new_content.contains("// Keep this user setting."));
+        assert!(second.new_content.contains("another-provider"));
+        assert!(second.new_content.contains("\"openrouter/qwen/coder\":"));
+        assert!(
+            second
+                .new_content
+                .contains("\"model\": \"ultimate-router/ollama/local-coder\"")
+        );
+        assert!(
+            second
+                .new_content
+                .contains("@opencode/ai/providers/openai-compatible")
+        );
+        assert!(!apply("ollama/local-coder", false).changed);
     }
 
     #[test]
@@ -575,9 +667,9 @@ mod tests {
             assert!(first.changed, "{} should report changed", spec.id);
             assert!(first.target_path.is_file(), "{} file missing", spec.id);
 
-            // Detection immediately sees it as installed AND pointed at Ultimate Router
+            // Writing a config cannot install an agent.
             let detected = detect_agent_in_home(spec, home.path(), gateway, false);
-            assert!(detected.installed, "{} not detected as installed", spec.id);
+            assert!(!detected.installed, "{} misdetected as installed", spec.id);
             assert!(detected.config_exists, "{} config_exists false", spec.id);
             assert!(
                 detected.pointed_at_router,
@@ -648,7 +740,7 @@ mod tests {
         assert!(!before.installed);
         assert!(!before.pointed_at_router);
 
-        // Pointed at Anthropic official URL -> installed, not pointed at router
+        // A config file alone is neither an installation nor a router setup.
         let cc_path = home.path().join(".claude").join("settings.json");
         fs::create_dir_all(cc_path.parent().unwrap()).unwrap();
         fs::write(
@@ -657,7 +749,7 @@ mod tests {
         )
         .unwrap();
         let official = detect_agent_in_home(cc_spec, home.path(), gateway, false);
-        assert!(official.installed);
+        assert!(!official.installed);
         assert!(official.config_exists);
         assert!(!official.pointed_at_router);
         assert_eq!(
@@ -673,27 +765,54 @@ mod tests {
         .unwrap();
         let local_match = detect_agent_in_home(cc_spec, home.path(), gateway, false);
         assert!(local_match.pointed_at_router);
+        assert!(!local_match.installed);
 
         // Desktop app bundle detection in ~/Applications
         let cursor_app = home.path().join("Applications").join("Cursor.app");
         fs::create_dir_all(&cursor_app).unwrap();
-        let cursor_det =
-            detect_agent_in_home(find_agent("cursor").unwrap(), home.path(), gateway, false);
-        assert!(cursor_det.installed);
-        assert_eq!(cursor_det.app_path.as_deref(), Some(cursor_app.as_path()));
+        let cursor = find_agent("cursor").unwrap();
+        assert!(!detect_agent_in_home(cursor, home.path(), gateway, false).installed);
+        #[cfg(unix)]
+        {
+            let executable = cursor_app.join("Contents/MacOS/Cursor");
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            write_test_executable(&executable);
+            let detected = detect_agent_in_home(cursor, home.path(), gateway, false);
+            assert_eq!(detected.app_path.as_deref(), Some(cursor_app.as_path()));
+            assert!(detected.installed);
+        }
 
         // Local binary detection in ~/.local/bin
-        let aider_bin = home.path().join(".local").join("bin").join("aider");
-        fs::create_dir_all(aider_bin.parent().unwrap()).unwrap();
-        fs::write(&aider_bin, "#!/bin/sh\n").unwrap();
-        let aider_det =
-            detect_agent_in_home(find_agent("aider").unwrap(), home.path(), gateway, false);
-        assert!(aider_det.installed);
-        assert_eq!(aider_det.binary_path.as_deref(), Some(aider_bin.as_path()));
+        #[cfg(unix)]
+        {
+            let aider = find_agent("aider").unwrap();
+            let aider_bin = home.path().join(".local/bin/aider");
+            fs::create_dir_all(aider_bin.parent().unwrap()).unwrap();
+            fs::write(&aider_bin, "#!/bin/sh\n").unwrap();
+            assert!(!detect_agent_in_home(aider, home.path(), gateway, false).installed);
+            write_test_executable(&aider_bin);
+            let detected = detect_agent_in_home(aider, home.path(), gateway, false);
+            assert_eq!(detected.binary_path.as_deref(), Some(aider_bin.as_path()));
+            assert!(detected.installed);
+        }
+
+        let extension = home.path().join(".vscode/extensions/github.copilot-chat-1.2.3");
+        fs::create_dir_all(&extension).unwrap();
+        let copilot = find_agent("github-copilot").unwrap();
+        assert!(!detect_agent_in_home(copilot, home.path(), gateway, false).installed);
+        fs::write(extension.join("package.json"), r#"{"publisher":"GitHub","name":"copilot-chat"}"#).unwrap();
+        assert!(detect_agent_in_home(copilot, home.path(), gateway, false).installed);
 
         // Full system detection smoke test returns all 42 agents
         let all_det = detect_installed_agents();
         assert_eq!(all_det.len(), AGENT_COUNT);
+    }
+
+    #[cfg(unix)]
+    fn write_test_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     // ── 5. Presets Tests ───────────────────────────────────────────────────────

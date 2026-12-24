@@ -1,896 +1,759 @@
-//! Coding Agents & CLI Tools Hub (`views/agents.rs`).
-//!
-//! Full 42-agent integration directory with live detection badges, instant selection,
-//! one-click atomic `.ur.bak`-preserving auto-patching, dry-run previewing, copyable
-//! shell environment exports, and syntax-highlighted configuration previews.
+//! Choose a coding agent and connect it to a model served by the gateway.
 
-use rune::{Cursor, El, ScrollSpec, Shadow, Tx, col, row, text};
-use rune_kit::{
-    Badge, BadgeVariant, Callout, CodeView, ControlSize, DescriptionList, Kit, TextInput,
-};
-use ur_agents::{AgentCategory, ConfigFormat};
+use rune::{Cursor, El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{Callout, CodeView, Combobox, ComboboxOption, Kit, TextInput};
+use ur_agents::{ConfigFormat, generate_agent_snippet};
+use ur_providers::{ConfiguredModelProvider, configured_model_providers};
 
 use crate::components::{
-    ButtonSize, StatusTone, empty_state, kumo_primary_button, kumo_secondary_button,
-    section_header, status_pill,
+    ButtonSize, StatusTone, kumo_ghost_button, kumo_primary_button, kumo_secondary_button,
+    section_header,
 };
-use crate::state::{AgentRowView, AppState, BackendCommand};
-use crate::theme::{KumoTokens, motion, tabular, ty};
+use crate::state::{AgentRowView, AppState, BackendCommand, NavPage, ProviderFilterCategory};
+use crate::theme::{KumoTokens, ty};
 
-/// Render the 42 Coding Agents & CLI Tools Hub studio view.
-pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, _layer: &mut Vec<El>) -> El {
-    let total_count = s.agents.len();
-    let installed_count = s.agents.iter().filter(|a| a.installed).count();
-    let configured_count = s.agents.iter().filter(|a| a.configured_for_ur).count();
-    let filtered = s.filtered_agents();
-
-    let selected: Option<&AgentRowView> = s
+pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<El>) -> El {
+    let agents = s.filtered_agents();
+    let selected = s
         .selected_agent_id
         .as_deref()
-        .and_then(|id| s.agents.iter().find(|a| a.spec.id == id))
-        .or_else(|| filtered.first().copied())
-        .or_else(|| s.agents.first());
+        .and_then(|id| s.agents.iter().find(|agent| agent.spec.id == id))
+        .or_else(|| agents.first().copied());
 
-    let mut root = col()
+    let mut list = col()
+        .key("agents-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(3.0);
+    if agents.is_empty() {
+        list = list.child(
+            text("No matching agents")
+                .font(ty::SECONDARY)
+                .color(t.text_subtle),
+        );
+    }
+    for agent in agents {
+        list = list.child(agent_row(
+            agent,
+            selected.map(|a| a.spec.id),
+            s.agent_setup_pending,
+            k,
+            t,
+        ));
+    }
+    let directory = col()
+        .w(224.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(
+            TextInput::new(&s.agent_filter)
+                .label("Search agents")
+                .placeholder("Search agents")
+                .leading_icon(k.glyph.search)
+                .clear_button()
+                .width(None)
+                .on_edit(|st: &mut AppState| &mut st.agent_filter)
+                .build(k)
+                .key("agents-search-input"),
+        )
+        .child(list);
+    let mut setup = col()
+        .key("agent-inspector-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(10.0)
+        .fill(t.base)
+        .radius(k.radius.lg)
+        .continuous_corners()
+        .border(1.0, t.hairline);
+    if let Some(agent) = selected {
+        setup = setup.child(agent_setup(s, agent, k, t, layer));
+    } else {
+        setup = setup.child(text("Choose an agent").font(ty::H3).color(t.text_strong));
+    }
+
+    col()
         .key("agents-view")
         .w_full()
         .grow(1.0)
-        .min_w(0.0)
         .min_h(0.0)
-        .gap(14.0);
-
-    // ── Header with Total / Installed / Routed pills ─────────────────────────
-    root = root.child(section_header(
-        k,
-        t,
-        "Coding Agents & CLI Tools",
-        "42 supported coding agents, IDE extensions, desktop IDEs, and ACP harnesses with atomic .ur.bak patching.",
-        Some(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(status_pill(
-                    k,
-                    t,
-                    &format!("{total_count} Agents"),
-                    StatusTone::Neutral,
-                ))
-                .child(status_pill(
-                    k,
-                    t,
-                    &format!("{installed_count} Installed"),
-                    StatusTone::Info,
-                ))
-                .child(status_pill(
-                    k,
-                    t,
-                    &format!("{configured_count} Routed"),
-                    StatusTone::Success,
-                )),
-        ),
-    ));
-
-    // ── Search & Rescan Toolbar ──────────────────────────────────────────────
-    let toolbar = row()
-        .key("agents-toolbar")
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    TextInput::new(&s.agent_filter)
-                        .label("Search coding agents")
-                        .placeholder(
-                            "Filter 42 agents by name, ID, category, or description (claude-code, codex, cursor, zed)...",
-                        )
-                        .leading_icon(k.glyph.search)
-                        .clear_button()
-                        .width(None)
-                        .on_edit(|st: &mut AppState| &mut st.agent_filter)
-                        .build(k)
-                        .key("agents-search-input"),
-                ),
-        )
-        .child(kumo_secondary_button(
+        .gap(16.0)
+        .child(section_header(
             k,
             t,
-            "agents-rescan-btn",
-            "Rescan Local",
-            ButtonSize::Sm,
-            |st: &mut AppState| {
-                st.send_cmd(BackendCommand::RefreshAll);
-                st.push_toast(
-                    "Scanning local coding agents",
-                    Some("Checking PATH binaries, app bundles, and config files.".to_string()),
-                    StatusTone::Info,
-                );
-            },
-        ));
-    root = root.child(toolbar);
-
-    // ── Optional Agent Patch / Dry-Run Status Callout ────────────────────────
-    if let Some(msg) = &s.last_agent_patch_msg {
-        let lower = msg.to_ascii_lowercase();
-        let callout = if lower.contains("error") || lower.contains("failed") {
-            Callout::danger()
-        } else if lower.contains("dry") || lower.contains("preview") {
-            Callout::info()
-        } else {
-            Callout::success()
-        };
-        root = root.child(
-            callout
-                .title("Agent Configuration Result")
-                .description(msg.clone())
-                .role("status")
-                .on_close(|st: &mut AppState| {
-                    st.last_agent_patch_msg = None;
-                })
-                .build(k)
-                .key("agents-patch-status"),
-        );
-    }
-
-    // ── Split Layout: Left Catalog List (1.15) | Right Selected Inspector (1.0)
-    let left_pane = build_agent_list_pane(s, k, t, &filtered, selected, total_count);
-    let right_pane = build_agent_inspector_pane(s, k, t, selected);
-
-    let split = row()
-        .key("agents-split")
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .gap(14.0)
-        .child(left_pane)
-        .child(right_pane);
-
-    root.child(split)
-}
-
-fn build_agent_list_pane(
-    s: &AppState,
-    k: &Kit,
-    t: &KumoTokens,
-    filtered: &[&AgentRowView],
-    selected: Option<&AgentRowView>,
-    total_count: usize,
-) -> El {
-    let selected_id = selected.map(|a| a.spec.id);
-
-    let header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            text("Agent Directory")
-                .font(ty::CAPTION_SEMIBOLD)
-                .color(t.text_subtle)
-                .single_line(),
-        )
-        .child(
-            text(format!("{} / {}", filtered.len(), total_count))
-                .font(tabular(ty::CAPTION_MEDIUM))
-                .color(t.text_subtle)
-                .single_line(),
-        );
-
-    let body = if filtered.is_empty() {
-        col()
-            .key("agents-list-empty")
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .center()
-            .child(empty_state(
+            "Coding agents",
+            "",
+            Some(kumo_secondary_button(
                 k,
                 t,
-                "No matching coding agents",
-                "Clear your filter to browse all 42 built-in coding agents, IDEs, and ACP backends.",
-                Some(kumo_secondary_button(
-                    k,
-                    t,
-                    "agents-clear-filter-btn",
-                    "Clear Search",
-                    ButtonSize::Sm,
-                    |st: &mut AppState, tx: &mut Tx| {
-                        tx.instant();
-                        st.agent_filter.clear();
-                    },
-                )),
-            ))
-    } else {
-        let mut list = col()
-            .key("agents-list-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .gap(6.0);
-
-        for agent in filtered {
-            let is_selected = selected_id == Some(agent.spec.id);
-            list = list.child(agent_list_row(
-                k,
-                t,
-                agent,
-                is_selected,
-                !s.agent_filter.text.is_empty(),
-            ));
-        }
-        list
-    };
-
-    fill_layer_card(t, "agents-list-card", 1.15, Some(header), body)
-}
-
-fn agent_list_row(
-    k: &Kit,
-    t: &KumoTokens,
-    agent: &AgentRowView,
-    selected: bool,
-    _filtered_mode: bool,
-) -> El {
-    let id = agent.spec.id;
-    let bg = if selected { t.brand_tint } else { t.base };
-    let border = if selected { t.brand } else { t.hairline };
-
-    let status_badge = if agent.configured_for_ur {
-        status_pill(k, t, "Routed", StatusTone::Success)
-    } else if agent.installed {
-        status_pill(k, t, "Installed", StatusTone::Info)
-    } else {
-        Badge::new("Not Detected")
-            .variant(BadgeVariant::Subtle)
-            .build(k)
-    };
-
-    let mut top_row = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(8.0)
+                "agents-rescan-btn",
+                "Rescan",
+                ButtonSize::Sm,
+                |st: &mut AppState| st.send_cmd(BackendCommand::RefreshAll),
+            )),
+        ))
         .child(
             row()
-                .items_center()
-                .gap(7.0)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    text(agent.spec.name)
-                        .font(ty::SECONDARY_SEMIBOLD)
-                        .color(if selected {
-                            t.brand_text
-                        } else {
-                            t.text_strong
-                        })
-                        .truncate(),
-                )
-                .child(category_pill(k, t, agent.spec.category)),
-        )
-        .child(row().items_center().gap(6.0).child(status_badge));
-
-    if agent.spec.supports_acp {
-        top_row = top_row.child(
-            Badge::new("ACP")
-                .mono()
-                .variant(BadgeVariant::Accent)
-                .build(k),
-        );
-    }
-
-    let bottom_row = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(10.0)
-        .child(
-            text(agent.spec.description)
-                .font(ty::CAPTION)
-                .color(t.text_subtle)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            Badge::new(agent.spec.preferred_wire_format.as_str())
-                .mono()
-                .variant(BadgeVariant::Neutral)
-                .build(k),
-        );
-
-    col()
-        .key(format!("agent-row-{id}"))
-        .role("button")
-        .focusable(true)
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(bg)
-        .hover_fill(if selected { t.brand_tint } else { t.tint })
-        .press_fill(if selected { t.brand_tint } else { t.fill })
-        .border(1.0, border)
-        .cursor(Cursor::Pointer)
-        .hover_motion(motion::INSTANT, motion::HOVER_EXIT)
-        .press_motion(motion::INSTANT, motion::SNAP)
-        .focus_ring(2.0, 2.0, t.brand)
-        .on_press(move |st: &mut AppState, tx: &mut Tx| {
-            tx.instant();
-            st.selected_agent_id = Some(id.to_string());
-        })
-        .child(top_row)
-        .child(bottom_row)
-}
-
-fn build_agent_inspector_pane(
-    s: &AppState,
-    k: &Kit,
-    t: &KumoTokens,
-    selected: Option<&AgentRowView>,
-) -> El {
-    let Some(agent) = selected else {
-        return fill_layer_card(
-            t,
-            "agent-inspector-card",
-            1.0,
-            Some(
-                text("Agent Inspector")
-                    .font(ty::CAPTION_SEMIBOLD)
-                    .color(t.text_subtle),
-            ),
-            col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .center()
-                .child(empty_state(
-                    k,
-                    t,
-                    "Select an agent",
-                    "Choose any coding agent from the directory to inspect configuration snippets and one-click setup.",
-                    None,
-                )),
-        );
-    };
-
-    let spec = agent.spec;
-    let agent_id_str = spec.id.to_string();
-    let patch_tone = if spec.supports_auto_patch {
-        StatusTone::Brand
-    } else {
-        StatusTone::Neutral
-    };
-    let patch_label = if spec.supports_auto_patch {
-        "Auto-Patchable"
-    } else {
-        "Manual Guide"
-    };
-
-    let header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .shrink()
-                .min_w(0.0)
+                .gap(16.0)
+                .child(directory)
                 .child(
-                    text("Agent Inspector")
-                        .font(ty::CAPTION_SEMIBOLD)
-                        .color(t.text_subtle)
-                        .single_line(),
-                )
-                .child(
-                    Badge::new(spec.id)
-                        .mono()
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(setup),
                 ),
         )
-        .child(status_pill(k, t, patch_label, patch_tone));
-
-    // Title & status badges
-    let mut badges_row = row()
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .gap(6.0)
-        .child(category_pill(k, t, spec.category))
-        .child(
-            Badge::new(spec.preferred_wire_format.as_str())
-                .mono()
-                .variant(BadgeVariant::Neutral)
-                .build(k),
-        );
-
-    if agent.configured_for_ur {
-        badges_row = badges_row.child(status_pill(k, t, "Routed to UR", StatusTone::Success));
-    } else if agent.installed {
-        badges_row = badges_row.child(status_pill(k, t, "Installed Locally", StatusTone::Info));
-    } else {
-        badges_row = badges_row.child(status_pill(k, t, "Not Detected", StatusTone::Neutral));
-    }
-    if spec.supports_acp {
-        badges_row = badges_row.child(status_pill(k, t, "ACP Capable", StatusTone::Brand));
-    }
-
-    let title_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(text(spec.name).font(ty::H3).color(t.text_strong))
-        .child(badges_row)
-        .child(
-            text(spec.description)
-                .font(ty::SECONDARY)
-                .color(t.text_subtle)
-                .wrap()
-                .w_full(),
-        );
-
-    // Metadata description list
-    let binary_display = agent
-        .binary_path
-        .as_deref()
-        .unwrap_or("Not detected on local PATH / Applications");
-    let config_path_display = agent
-        .snippet
-        .target_path
-        .as_deref()
-        .or(spec.config_path_template)
-        .unwrap_or("Environment / Manual IDE Settings");
-
-    let mut details = DescriptionList::new()
-        .key(format!("agent-meta-{}", spec.id))
-        .label(format!("{} metadata", spec.name))
-        .control_size(ControlSize::Small)
-        .label_width(110.0)
-        .item_mono("Binary / App", binary_display)
-        .item_mono("Config Path", config_path_display)
-        .item_mono("Wire Format", spec.preferred_wire_format.as_str());
-
-    if let Some(launch) = agent
-        .snippet
-        .launch_command
-        .as_deref()
-        .or(spec.launch_command)
-    {
-        details = details.item_mono("Launch Cmd", launch);
-    }
-
-    let meta_box = col()
-        .w_full()
-        .padding(12.0)
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(t.elevated)
-        .border(1.0, t.hairline)
-        .child(details.build(k));
-
-    // Action Bar: Auto-Configure | Preview Dry-Run | Copy Shell Env
-    let auto_cfg_btn = if spec.supports_auto_patch {
-        let id = agent_id_str.clone();
-        let name = spec.name;
-        kumo_primary_button(
-            k,
-            t,
-            format!("agent-auto-cfg-{}", spec.id),
-            "Auto-Configure",
-            ButtonSize::Sm,
-            move |st: &mut AppState| {
-                st.send_cmd(BackendCommand::SetupAgent {
-                    agent_id: id.clone(),
-                    dry_run: false,
-                    model: None,
-                });
-                st.push_toast(
-                    format!("Patching {name}"),
-                    Some("Writing atomic config with .ur.bak backup.".to_string()),
-                    StatusTone::Info,
-                );
-            },
-        )
-    } else {
-        disabled_action_button(
-            k,
-            t,
-            format!("agent-auto-cfg-disabled-{}", spec.id),
-            "Auto-Configure",
-            true,
-        )
-    };
-
-    let dry_run_btn = if spec.supports_auto_patch {
-        let id = agent_id_str.clone();
-        let name = spec.name;
-        kumo_secondary_button(
-            k,
-            t,
-            format!("agent-dry-run-{}", spec.id),
-            "Preview Dry-Run",
-            ButtonSize::Sm,
-            move |st: &mut AppState| {
-                st.send_cmd(BackendCommand::SetupAgent {
-                    agent_id: id.clone(),
-                    dry_run: true,
-                    model: None,
-                });
-                st.push_toast(
-                    format!("Dry-run preview for {name}"),
-                    Some("Computing diff without touching files.".to_string()),
-                    StatusTone::Neutral,
-                );
-            },
-        )
-    } else {
-        disabled_action_button(
-            k,
-            t,
-            format!("agent-dry-run-disabled-{}", spec.id),
-            "Preview Dry-Run",
-            false,
-        )
-    };
-
-    let shell_copy_key = format!("agent-shell-copy-{}", spec.id);
-    let shell_exports = agent.snippet.shell_exports.clone();
-    let shell_copy_key_cb = shell_copy_key.clone();
-    let shell_btn_label = if s.is_copied(&shell_copy_key) {
-        "Copied Shell Env"
-    } else {
-        "Copy Shell Env"
-    };
-    let copy_shell_btn = kumo_secondary_button(
-        k,
-        t,
-        format!("agent-copy-shell-btn-{}", spec.id),
-        shell_btn_label,
-        ButtonSize::Sm,
-        move |st: &mut AppState, tx: &mut Tx| {
-            tx.copy(shell_exports.clone());
-            st.mark_copied(shell_copy_key_cb.clone());
-            st.push_toast(
-                "Shell environment copied",
-                Some("Paste into your terminal or shell rc file.".to_string()),
-                StatusTone::Success,
-            );
-        },
-    );
-
-    let actions_row = row()
-        .key(format!("agent-actions-{}", spec.id))
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .gap(8.0)
-        .child(auto_cfg_btn)
-        .child(dry_run_btn)
-        .child(copy_shell_btn);
-
-    // Shell Exports CodeView
-    let shell_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("Shell Environment Exports")
-                        .font(ty::CAPTION_SEMIBOLD)
-                        .color(t.text_default),
-                )
-                .child(
-                    Badge::new("bash")
-                        .mono()
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                ),
-        )
-        .child(
-            CodeView::new(&agent.snippet.shell_exports)
-                .key(format!("agent-shell-code-{}", spec.id))
-                .label(format!("{} shell exports", spec.name))
-                .language("bash")
-                .line_numbers(true)
-                .wrap(true)
-                .max_height(145.0)
-                .scroll_bar(true)
-                .style(ty::MONO_SM)
-                .build(k),
-        );
-
-    // Config File Preview CodeView
-    let (cfg_lang, cfg_badge) = config_format_lang(agent.snippet.format);
-    let cfg_copy_key = format!("agent-cfg-copy-{}", spec.id);
-    let cfg_preview_copy = agent.snippet.config_preview.clone();
-    let cfg_copy_key_cb = cfg_copy_key.clone();
-    let cfg_copy_label = if s.is_copied(&cfg_copy_key) {
-        "Copied"
-    } else {
-        "Copy Snippet"
-    };
-
-    let config_code = if let Some(lang) = cfg_lang {
-        CodeView::new(&agent.snippet.config_preview)
-            .key(format!("agent-cfg-code-{}", spec.id))
-            .label(format!("{} configuration snippet", spec.name))
-            .language(lang)
-            .line_numbers(true)
-            .wrap(true)
-            .max_height(210.0)
-            .scroll_bar(true)
-            .style(ty::MONO_SM)
-            .build(k)
-    } else {
-        CodeView::new(&agent.snippet.config_preview)
-            .key(format!("agent-cfg-code-{}", spec.id))
-            .label(format!("{} configuration guide", spec.name))
-            .line_numbers(false)
-            .wrap(true)
-            .max_height(210.0)
-            .scroll_bar(true)
-            .style(ty::MONO_SM)
-            .build(k)
-    };
-
-    let config_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            text("Configuration File Snippet")
-                                .font(ty::CAPTION_SEMIBOLD)
-                                .color(t.text_default),
-                        )
-                        .child(
-                            Badge::new(cfg_badge)
-                                .mono()
-                                .variant(BadgeVariant::Subtle)
-                                .build(k),
-                        ),
-                )
-                .child(kumo_secondary_button(
-                    k,
-                    t,
-                    format!("agent-copy-cfg-btn-{}", spec.id),
-                    cfg_copy_label,
-                    ButtonSize::Sm,
-                    move |st: &mut AppState, tx: &mut Tx| {
-                        tx.copy(cfg_preview_copy.clone());
-                        st.mark_copied(cfg_copy_key_cb.clone());
-                    },
-                )),
-        )
-        .child(config_code);
-
-    // Setup notes
-    let instructions = col()
-        .w_full()
-        .gap(4.0)
-        .padding(10.0)
-        .radius(k.radius.md)
-        .continuous_corners()
-        .fill(t.elevated)
-        .border(1.0, t.hairline)
-        .child(
-            text("Setup Notes")
-                .font(ty::CAPTION_SEMIBOLD)
-                .color(t.text_default),
-        )
-        .child(
-            text(&agent.snippet.instructions)
-                .font(ty::CAPTION)
-                .color(t.text_subtle)
-                .wrap()
-                .w_full(),
-        );
-
-    let scroll_body = col()
-        .key(format!("agent-inspector-scroll-{}", spec.id))
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .gap(14.0)
-        .child(title_section)
-        .child(meta_box)
-        .child(actions_row)
-        .child(shell_section)
-        .child(config_section)
-        .child(instructions);
-
-    fill_layer_card(t, "agent-inspector-card", 1.0, Some(header), scroll_body)
 }
 
-fn category_short_label(category: AgentCategory) -> &'static str {
-    match category {
-        AgentCategory::CliCoder => "CLI Coder",
-        AgentCategory::IdeExtension => "IDE Extension",
-        AgentCategory::DesktopIde => "Desktop IDE",
-        AgentCategory::AgentFramework => "Agent Framework",
-        AgentCategory::CloudAgent => "Cloud Agent",
-        AgentCategory::AcpBackend => "ACP",
-    }
-}
-
-fn category_pill(k: &Kit, t: &KumoTokens, category: AgentCategory) -> El {
-    let (bg, fg) = match category {
-        AgentCategory::CliCoder => (t.brand_tint, t.brand_text),
-        AgentCategory::IdeExtension => (t.info_tint, t.info_text),
-        AgentCategory::DesktopIde => (t.orange_tint, t.orange_text),
-        AgentCategory::AgentFramework => (t.success_tint, t.success_text),
-        AgentCategory::CloudAgent => (t.warning_tint, t.warning_text),
-        AgentCategory::AcpBackend => (t.tint, t.text_default),
-    };
-    Badge::new(category_short_label(category))
-        .colors(bg, fg, Some(t.hairline))
-        .build(k)
-}
-
-fn config_format_lang(format: ConfigFormat) -> (Option<&'static str>, &'static str) {
-    match format {
-        ConfigFormat::Json => (Some("json"), "JSON"),
-        ConfigFormat::Toml => (Some("toml"), "TOML"),
-        ConfigFormat::Yaml => (Some("yaml"), "YAML"),
-        ConfigFormat::Env => (Some("bash"), "ENV"),
-        ConfigFormat::ManualGuide => (None, "GUIDE"),
-    }
-}
-
-fn disabled_action_button(
+fn agent_row(
+    agent: &AgentRowView,
+    selected: Option<&str>,
+    disabled: bool,
     k: &Kit,
     t: &KumoTokens,
-    key: String,
-    label: &str,
-    primary_style: bool,
 ) -> El {
-    let (fill, border, fg) = if primary_style {
-        (t.fill, t.hairline, t.text_placeholder)
+    let id = agent.spec.id;
+    let selected = selected == Some(id);
+    let status = if !agent.installed && agent.configured_for_ur {
+        "Config only"
+    } else if agent.configured_for_ur {
+        "Configured"
+    } else if agent.installed {
+        "Installed"
     } else {
-        (t.recessed, t.hairline, t.text_placeholder)
+        ""
     };
-    row()
-        .key(key)
+    let mut item = row()
+        .key(format!("agent-row-{id}"))
         .role("button")
-        .label(label)
-        .disabled(true)
-        .h(ButtonSize::Sm.height())
-        .px(ButtonSize::Sm.px())
-        .center()
+        .focusable(!disabled)
+        .w_full()
+        .min_h(36.0)
+        .items_center()
+        .gap(6.0)
+        .px(9.0)
         .radius(k.radius.md)
-        .continuous_corners()
-        .fill(fill)
-        .border(1.0, border)
+        .fill(if selected { t.brand_tint } else { t.base })
+        .hover_fill(if selected { t.brand_tint } else { t.tint })
+        .focus_ring(2.0, 2.0, t.brand)
         .child(
-            text(label)
-                .font(ButtonSize::Sm.text_style())
-                .color(fg)
-                .single_line(),
+            text(agent.spec.name)
+                .font(ty::SECONDARY_MEDIUM)
+                .color(if selected {
+                    t.brand_text
+                } else {
+                    t.text_strong
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
+        .child(text(status).font(ty::CAPTION).color(t.text_subtle));
+    if !disabled {
+        item = item
+            .cursor(Cursor::Pointer)
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                tx.instant();
+                st.select_agent(id);
+            });
+    }
+    item
 }
 
-/// Full-height Cloudflare Kumo two-layer `LayerCard` variant with `.grow(weight).min_h(0.0)`
-/// preserved across both tray and inner layers so internal scroll viewports stay bounded.
-fn fill_layer_card(
+fn agent_setup(
+    s: &AppState,
+    agent: &AgentRowView,
+    k: &Kit,
     t: &KumoTokens,
-    key: &str,
-    grow_weight: f32,
-    header: Option<El>,
-    body: El,
+    layer: &mut Vec<El>,
 ) -> El {
-    const OUTER_RADIUS: f32 = 12.0;
-    const TRAY_PADDING: f32 = 4.0;
-    let inner_radius = motion::concentric_radius(OUTER_RADIUS, TRAY_PADDING);
+    let id = agent.spec.id;
+    let feedback = s
+        .agent_setup_feedback
+        .as_ref()
+        .filter(|result| result.agent_id == id);
+    let mut body = col()
+        .key(format!("agent-setup-{id}"))
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(agent.spec.name)
+                .font(ty::H3)
+                .color(t.text_strong)
+                .truncate(),
+        );
 
-    let mut outer = col()
-        .key(key)
-        .grow(grow_weight)
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(t.elevated)
-        .radius(OUTER_RADIUS)
-        .continuous_corners()
-        .border(1.0, t.hairline)
-        .padding(TRAY_PADDING);
-
-    if let Some(hdr) = header {
-        outer = outer.child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .px(10.0)
-                .pt(5.0)
-                .pb(7.0)
-                .child(hdr),
+    if !agent.installed {
+        body = body.child(
+            text("Not detected on this Mac or PC")
+                .key("agent-install-hint")
+                .font(ty::SECONDARY)
+                .color(t.text_subtle)
+                .wrap(),
         );
     }
 
-    let inner = col()
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .fill(t.base)
-        .radius(inner_radius)
-        .continuous_corners()
-        .border(1.0, t.line)
-        .box_shadow(Shadow {
-            y: 1.0,
-            blur: 2.0,
-            color: t.shadow_ambient,
-            ..Shadow::default()
-        })
-        .padding(14.0)
-        .child(body);
+    if let Some(saved) = s.saved_agent_target(id) {
+        let mut saved_row = row().key("agent-saved-setup").items_center().w_full().gap(8.0)
+            .child(text(format!("Saved: {saved}")).font(ty::CAPTION).color(t.text_subtle).min_w(0.0).shrink().truncate());
+        if id == "pi" && agent.installed
+            && let Ok(snippet) = generate_agent_snippet(id, &s.gateway_base_url(), "ur-local-key", Some(saved))
+            && let Some(command) = snippet.launch_command.as_deref()
+        {
+            saved_row = saved_row.child(copy_button(s, k, t, "agent-copy-saved-launch", "Copy Pi launch command", command));
+        }
+        body = body.child(saved_row);
+    }
 
-    outer.child(inner)
+    let providers = configured_model_providers(&s.config.providers, |account| {
+        s.discovered_models.get(&account.id).cloned()
+    });
+    let provider = s
+        .agent_model_selection
+        .provider_id
+        .as_deref()
+        .and_then(|id| providers.iter().find(|p| p.id == id));
+    let target = provider.and_then(|p| p.target(s.agent_model_selection.model_id.as_deref()?));
+    let last = &s.last_saved_agent_model;
+    let reusable_target = providers
+        .iter()
+        .find(|p| Some(p.id.as_str()) == last.provider_id.as_deref())
+        .and_then(|p| p.target(last.model_id.as_deref()?));
+
+    if providers.is_empty() {
+        body = body
+            .child(
+                text("Connect a provider to choose a model.")
+                    .key("agent-connect-hint")
+                    .font(ty::SECONDARY)
+                    .color(t.text_subtle)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .key("agent-add-provider-actions")
+                    .child(kumo_primary_button(
+                        k,
+                        t,
+                        "agent-add-provider",
+                        "Add provider",
+                        ButtonSize::Base,
+                        |st: &mut AppState| {
+                            st.page = NavPage::Providers;
+                            st.provider_category = ProviderFilterCategory::All;
+                            st.provider_search.clear();
+                        },
+                    )),
+            );
+    } else {
+        let provider_options: Vec<_> = providers
+            .iter()
+            .map(|p| ComboboxOption::new(&p.id, &p.name))
+            .collect();
+        let selecting = s.agent_setup_pending;
+        let provider_field = picker_field(
+            "Provider",
+            Combobox::new(
+                "agent-provider",
+                &s.agent_provider_picker,
+                &provider_options,
+                |st: &mut AppState| &mut st.agent_provider_picker,
+            )
+            .label("Provider")
+            .placeholder("Choose a provider")
+            .current(provider.map(|p| p.id.as_str()))
+            .disabled(selecting)
+            .on_choose(move |st: &mut AppState, provider, _| {
+                st.select_agent(id);
+                if st.agent_model_selection.provider_id.as_deref() != Some(provider) {
+                    st.agent_model_selection.provider_id = Some(provider.to_string());
+                    st.agent_model_selection.model_id = None;
+                    st.agent_model_picker = Default::default();
+                    st.agent_setup_feedback = None;
+                }
+            })
+            .fill()
+            .build(k, layer),
+            t,
+        );
+        body = body.child(
+            row()
+                .key("agent-model-controls")
+                .w_full()
+                .gap(10.0)
+                .child(
+                    col()
+                        .key("agent-provider-field")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(provider_field),
+                )
+                .child(
+                    col()
+                        .key("agent-model-field")
+                        .grow(1.6)
+                        .min_w(0.0)
+                        .child(model_picker(s, provider, k, t, layer)),
+                ),
+        );
+        let mut actions = row().key("agent-setup-actions").items_center().gap(6.0);
+
+        if let Some(target) = target.as_deref()
+            && agent.spec.supports_auto_patch
+            && !s.agent_setup_pending
+        {
+            let model = target.to_string();
+            actions = actions.child(kumo_primary_button(
+                k,
+                t,
+                "agent-save",
+                "Save setup",
+                ButtonSize::Base,
+                move |st: &mut AppState| st.setup_agent_model(id, &model, false),
+            ));
+        } else if s.agent_setup_pending {
+            actions = actions.child(
+                text("Saving changes…")
+                    .key("agent-save-pending")
+                    .font(ty::SECONDARY)
+                    .color(t.text_subtle),
+            );
+        }
+        if let Some(provider) = provider.filter(|_| !selecting) {
+            let id = provider.id.clone();
+            actions = actions.child(kumo_ghost_button(
+                k,
+                t,
+                "agent-refresh-models",
+                "Refresh models",
+                ButtonSize::Sm,
+                move |st: &mut AppState| {
+                    st.send_cmd(BackendCommand::RefreshProviderModels(id.clone()))
+                },
+            ));
+        }
+        if target.is_some() || provider.is_some() || selecting {
+            body = body.child(actions);
+        }
+    }
+
+    if reusable_target.is_some() && reusable_target != target && !s.agent_setup_pending {
+        body = body.child(row().key("agent-reuse-actions").child(kumo_ghost_button(
+            k,
+            t,
+            "agent-reuse-model",
+            "Use last saved model",
+            ButtonSize::Sm,
+            move |st: &mut AppState| {
+                st.select_agent(id);
+                st.agent_model_selection = st.last_saved_agent_model.clone();
+                st.agent_setup_feedback = None;
+            },
+        )));
+    }
+
+    if let Some(result) = feedback {
+        let callout = match result.tone {
+            StatusTone::Danger => Callout::danger().title("Setup failed"),
+            StatusTone::Success => Callout::success().title("Setup saved"),
+            _ => Callout::info().title("Config preview"),
+        };
+        body = body.child(
+            callout
+                .description(&result.message)
+                .role("status")
+                .build(k)
+                .key("agent-setup-feedback"),
+        );
+        if result.tone == StatusTone::Success {
+            body = body.child(
+                text("Select another agent to reuse this model.")
+                    .key("agent-reuse-hint")
+                    .font(ty::SECONDARY)
+                    .color(t.text_subtle)
+                    .wrap(),
+            );
+            if id != "pi" && let Some(launch) = agent.spec.launch_command {
+                body = body.child(row().key("agent-launch-actions").child(copy_button(
+                    s,
+                    k,
+                    t,
+                    "agent-copy-launch",
+                    "Copy launch command",
+                    launch,
+                )));
+            }
+        }
+    }
+
+    let show_details = s.agent_details_open || !agent.spec.supports_auto_patch;
+    if agent.spec.supports_auto_patch {
+        body = body.child(row().key("agent-details-actions").child(kumo_ghost_button(
+            k,
+            t,
+            "agent-details",
+            if show_details {
+                "Hide configuration details"
+            } else {
+                "Configuration details"
+            },
+            ButtonSize::Sm,
+            move |st: &mut AppState| {
+                st.select_agent(id);
+                st.agent_details_open = !st.agent_details_open;
+            },
+        )));
+    }
+    if show_details {
+        body = body.child(details(s, agent, target.as_deref(), k, t).key("agent-details-content"));
+    }
+    body
+}
+
+fn picker_field(label: &str, picker: El, t: &KumoTokens) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(text(label).font(ty::SECONDARY_MEDIUM).color(t.text_strong))
+        .child(picker)
+}
+
+fn model_picker(
+    s: &AppState,
+    provider: Option<&ConfiguredModelProvider>,
+    k: &Kit,
+    t: &KumoTokens,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut options: Vec<_> = provider
+        .into_iter()
+        .flat_map(|provider| &provider.models)
+        .map(|id| ComboboxOption::new(id, id))
+        .collect();
+    let query = s.agent_model_picker.search().text.trim();
+    if let Some(provider) = provider
+        && provider.accepts_custom_model
+        && provider.target(query).is_some()
+        && !provider.models.iter().any(|id| id == query)
+    {
+        options.push(ComboboxOption::new(query, format!("Use {query}")));
+    }
+    let current = s
+        .agent_model_selection
+        .model_id
+        .as_deref()
+        .filter(|id| provider.is_some_and(|provider| provider.target(id).is_some()));
+    picker_field(
+        "Model",
+        Combobox::new(
+            "agent-model",
+            &s.agent_model_picker,
+            &options,
+            |st: &mut AppState| &mut st.agent_model_picker,
+        )
+        .label("Model")
+        .placeholder(match provider {
+            None => "Choose a provider first",
+            Some(provider) if provider.models.is_empty() => "Enter a model ID",
+            Some(_) => "Choose a model",
+        })
+        .current(current)
+        .current_label(current)
+        .disabled(provider.is_none() || s.agent_setup_pending)
+        .on_choose(|st: &mut AppState, model, _| {
+            st.agent_model_selection.model_id = Some(model.to_string());
+            st.agent_setup_feedback = None;
+        })
+        .fill()
+        .build(k, layer),
+        t,
+    )
+}
+
+fn details(
+    s: &AppState,
+    agent: &AgentRowView,
+    target: Option<&str>,
+    k: &Kit,
+    t: &KumoTokens,
+) -> El {
+    let id = agent.spec.id;
+    let mut body = col().w_full().gap(8.0);
+    if target.is_none() && agent.spec.supports_auto_patch {
+        return body.child(text("Choose a provider and model to preview setup.").font(ty::CAPTION).color(t.text_subtle));
+    }
+    if agent.spec.supports_auto_patch
+        && !s.agent_setup_pending
+        && let Some(target) = target
+    {
+        let model = target.to_string();
+        body = body.child(row().child(kumo_secondary_button(
+            k,
+            t,
+            "agent-preview",
+            "Preview file changes",
+            ButtonSize::Sm,
+            move |st: &mut AppState| st.setup_agent_model(id, &model, true),
+        )));
+    }
+
+    let snippet = generate_agent_snippet(
+        id,
+        &s.gateway_base_url(),
+        s.config.server.api_key.as_deref().unwrap_or("ur-local-key"),
+        target,
+    )
+    .unwrap_or_else(|_| agent.snippet.clone());
+    let preview = s
+        .agent_setup_feedback
+        .as_ref()
+        .filter(|feedback| feedback.agent_id == id)
+        .and_then(|feedback| feedback.preview.as_ref());
+
+    if !agent.spec.supports_auto_patch || preview.is_some() {
+        let content = preview.map_or(snippet.config_preview.as_str(), |patch| {
+            patch.new_content.as_str()
+        });
+        let mut code = CodeView::new(content)
+            .key("agent-config-preview")
+            .max_height(225.0)
+            .scroll_bar(true)
+            .wrap(true);
+        code = match snippet.format {
+            ConfigFormat::Json => code.language("json"),
+            ConfigFormat::Yaml => code.language("yaml"),
+            ConfigFormat::Toml => code.language("toml"),
+            _ => code,
+        };
+        body = body.child(code.build(k)).child(row().child(copy_button(
+            s,
+            k,
+            t,
+            "agent-copy-config",
+            "Copy configuration",
+            content,
+        )));
+    }
+    if !snippet.shell_exports.is_empty() && (target.is_some() || !agent.spec.supports_auto_patch) {
+        body = body.child(row().child(copy_button(
+            s,
+            k,
+            t,
+            "agent-copy-env",
+            "Copy shell settings",
+            &snippet.shell_exports,
+        )));
+    }
+    body
+}
+
+fn copy_button(
+    s: &AppState,
+    k: &Kit,
+    t: &KumoTokens,
+    key: &'static str,
+    label: &str,
+    value: &str,
+) -> El {
+    let value = value.to_string();
+    kumo_secondary_button(
+        k,
+        t,
+        key,
+        if s.is_copied(key) { "Copied" } else { label },
+        ButtonSize::Sm,
+        move |st: &mut AppState, tx: &mut Tx| {
+            tx.copy(value.clone());
+            st.mark_copied(key);
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::{kumo_kit, kumo_tokens};
-    use rune::{Cx, Env, Runtime, el};
+    use rune::{Cx, Env, Runtime};
+    use ur_core::ProviderAccountConfig;
+
+    fn render(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let dark = s.is_dark(cx.env().system_dark);
+        let mut layer = Vec::new();
+        let body = view(s, kumo_kit(dark), &kumo_tokens(dark), &mut layer);
+        rune_kit::root(body, layer)
+    }
+
+    fn choose_agent(rt: &mut Runtime<AppState>, id: &str) {
+        rt.click(&format!("agent-row-{id}"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent_id.as_deref(), Some(id));
+    }
 
     #[test]
-    fn agents_view_renders_cleanly_in_light_and_dark_modes_and_switches_selection() {
+    fn selecting_and_reusing_a_model_sends_each_agents_target() {
         for dark in [false, true] {
-            let state = AppState::demo_seeded();
-            let mut rt = Runtime::new(
-                state,
-                |s: &AppState, cx: &mut Cx<AppState>| {
-                    let dark = s.is_dark(cx.env().system_dark);
-                    let k = kumo_kit(dark);
-                    let t = kumo_tokens(dark);
-                    let mut layer = Vec::new();
-                    let body = view(s, k, &t, &mut layer);
-                    let mut root = el().w_full().h_full().child(body);
-                    for ov in layer {
-                        root = root.child(ov);
-                    }
-                    root
+            let mut s = AppState::new();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            s.cmd_tx = Some(tx);
+            s.config.providers = vec![
+                ProviderAccountConfig {
+                    provider_id: "custom-test".into(),
+                    label: "Local inference".into(),
+                    models: vec!["qwen/coder".into(), "another-model".into()],
+                    ..Default::default()
                 },
-                (1280.0, 820.0),
-                Env::new(dark, 2.0),
-            );
+                ProviderAccountConfig {
+                    provider_id: "deepseek".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+            ];
+            let mut rt = Runtime::new(s, render, (728.0, 580.0), Env::new(dark, 2.0));
             rt.frame(0.0);
-            assert!(
-                rt.duplicate_keys().is_empty(),
-                "duplicate keys: {:?}",
-                rt.duplicate_keys()
-            );
-            assert!(rt.find("agent-row-claude-code").is_some());
-            assert!(rt.find("agent-row-codex").is_some());
+            choose_agent(&mut rt, "opencode");
+            assert!(rt.find("agents-list-scroll").is_some());
+            assert!(rt.find("agent-model-controls").is_some());
+            assert!(rt.find("agent-save").is_none());
+            assert!(rt.find("agent-config-preview").is_none());
 
-            rt.click("agent-row-codex");
-            assert_eq!(rt.state.selected_agent_id.as_deref(), Some("codex"));
+            rt.click("agent-provider-value-trigger");
+            rt.frame(0.0);
+            assert!(rt.find("agent-provider-option-deepseek").is_none());
+            rt.click("agent-provider-option-custom-test");
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.agent_model_selection.provider_id.as_deref(),
+                Some("custom-test")
+            );
+
+            rt.click("agent-model-value-trigger");
+            rt.frame(0.0);
+            rt.click("agent-model-option-qwen/coder");
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.agent_model_selection.model_id.as_deref(),
+                Some("qwen/coder")
+            );
+            assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+            rt.click("agent-save");
+
+            let BackendCommand::SetupAgent {
+                agent_id,
+                dry_run,
+                model,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("Save setup did not dispatch a model");
+            };
+            assert_eq!(agent_id, "opencode");
+            assert!(!dry_run);
+            assert_eq!(model.as_deref(), Some("custom-test/qwen/coder"));
+
+            rt.update(|st, _| {
+                st.agent_setup_pending = false;
+                st.remember_saved_agent_model("custom-test/qwen/coder");
+            });
+            choose_agent(&mut rt, "codex");
+            assert_eq!(
+                rt.state.agent_model_selection.model_id.as_deref(),
+                Some("qwen/coder")
+            );
+            rt.click("agent-save");
+            let BackendCommand::SetupAgent {
+                agent_id, model, ..
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("Switching agents dropped the saved model");
+            };
+            assert_eq!(agent_id, "codex");
+            assert_eq!(model.as_deref(), Some("custom-test/qwen/coder"));
+            rt.update(|st, _| {
+                st.agent_setup_pending = false;
+            });
+            rt.click("agent-model-value-trigger");
+            rt.frame(0.0);
+            rt.click("agent-model-option-another-model");
+            rt.frame(0.0);
+            assert!(rt.find("agent-reuse-model").is_some());
+            choose_agent(&mut rt, "opencode");
+            assert_eq!(
+                rt.state.agent_model_selection.model_id.as_deref(),
+                Some("qwen/coder")
+            );
+            choose_agent(&mut rt, "codex");
+            assert_eq!(
+                rt.state.agent_model_selection.model_id.as_deref(),
+                Some("another-model")
+            );
+            rt.click("agent-reuse-model");
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.agent_model_selection.model_id.as_deref(),
+                Some("qwen/coder")
+            );
         }
+    }
+
+    #[test]
+    fn fresh_snapshot_shows_saved_model_and_allows_saving_again() {
+        let mut s = AppState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        s.cmd_tx = Some(tx);
+        s.config.providers = vec![ProviderAccountConfig {
+            provider_id: "workbuddy".into(),
+            label: "WorkBuddy".into(),
+            models: vec!["kimi-k3.2-flash".into()],
+            ..Default::default()
+        }];
+        let spec = ur_agents::find_agent("pi").expect("pi spec");
+        let mut row = AgentRowView::from_spec(spec, &s.gateway_base_url(), "ur-local-key");
+        row.installed = true;
+        row.configured_for_ur = true;
+        s.agents = vec![row];
+        s.saved_agent_targets
+            .insert("pi".into(), "workbuddy/kimi-k3.2-flash".into());
+        s.hydrate_agent_selection(Some("workbuddy/kimi-k3.2-flash"));
+
+        let mut rt = Runtime::new(s, render, (728.0, 580.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("agent-saved-setup").is_some());
+        assert!(rt.find("agent-copy-saved-launch").is_some());
+        assert!(rt.find("agent-save").is_some());
+        assert_eq!(
+            rt.state.agent_model_selection.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+
+        rt.click("agent-save");
+        let BackendCommand::SetupAgent {
+            agent_id, model, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("Save setup did not dispatch the restored model");
+        };
+        assert_eq!(agent_id, "pi");
+        assert_eq!(model.as_deref(), Some("workbuddy/kimi-k3.2-flash"));
+    }
+
+    #[test]
+    fn no_connected_provider_has_a_clear_next_step() {
+        let mut rt = Runtime::new(
+            AppState::new(),
+            render,
+            (728.0, 580.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("agent-provider-value-trigger").is_none());
+        rt.click("agent-add-provider");
+        assert_eq!(rt.state.page, NavPage::Providers);
     }
 }

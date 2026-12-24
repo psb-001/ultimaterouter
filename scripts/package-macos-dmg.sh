@@ -100,7 +100,7 @@ detect_version() {
     if [ -z "$ver" ] && [ -f "${REPO_ROOT}/Cargo.toml" ]; then
         ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
     fi
-    printf '%s' "${ver:-1.0.0}"
+    printf '%s' "${ver:-1.0.1}"
 }
 
 VERSION="$(detect_version)"

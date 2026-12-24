@@ -135,18 +135,27 @@ pub async fn test_provider_connection(
                 latency_ms: start.elapsed().as_millis() as u64,
                 status_code: None,
                 discovered_models: Vec::new(),
-                message: format!("Connection failed: {err}"),
+                message: format!("Connection failed: {}", err.without_url()),
             };
         }
     };
 
     let status_code = resp.status().as_u16();
     let is_success = resp.status().is_success();
+    let html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"));
     let body = resp.text().await.unwrap_or_default();
     let latency_ms = start.elapsed().as_millis() as u64;
 
     if !is_success {
-        let snippet = truncate_snippet(&body, 280);
+        let snippet = if html {
+            String::new()
+        } else {
+            truncate_snippet(&body, 280)
+        };
         let message = if snippet.is_empty() {
             format!("HTTP {status_code}")
         } else {
@@ -161,8 +170,43 @@ pub async fn test_provider_connection(
         };
     }
 
-    let discovered_models = extract_models_from_body(&body);
-    let message = if discovered_models.is_empty() {
+    if html || body.trim_start().starts_with('<') {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms,
+            status_code: Some(status_code),
+            discovered_models: vec![],
+            message:
+                "The model endpoint returned a web page, not a model list. Check the provider URL."
+                    .into(),
+        };
+    }
+    let opencode_catalog =
+        spec.id == "opencode" && non_empty(account.base_url_override.as_deref()).is_none();
+    let discovered_models = if opencode_catalog {
+        let Some(models) = opencode_free_chat_models(&body) else {
+            return ConnectionTestResult {
+                ok: false,
+                latency_ms,
+                status_code: Some(status_code),
+                discovered_models: vec![],
+                message: "OpenCode returned an invalid model catalog.".into(),
+            };
+        };
+        models
+    } else if account.base_url_override.is_none()
+        && matches!(spec.id.as_str(), "workbuddy" | "codebuddy-cn")
+    {
+        tencent_config_models(&body)
+    } else {
+        extract_models_from_body(&body)
+    };
+    let message = if opencode_catalog {
+        format!(
+            "Found {} free chat models. OpenCode limits inference separately.",
+            discovered_models.len()
+        )
+    } else if discovered_models.is_empty() {
         format!("Connected successfully (HTTP {status_code})")
     } else {
         format!(
@@ -559,6 +603,74 @@ fn attach_auth_header(
 
 // ── Model discovery parsing & misc helpers ─────────────────────────────────────
 
+pub(crate) fn opencode_free_chat_models(body: &str) -> Option<Vec<String>> {
+    let payload: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in payload.get("data")?.as_array()? {
+        let zero = |pointer| entry.pointer(pointer).and_then(|v| v.as_f64()) == Some(0.0);
+        let no_paid_cache = entry
+            .pointer("/cost/text/input/cache")
+            .and_then(|value| value.as_object())
+            .is_none_or(|cache| cache.values().all(|value| value.as_f64() == Some(0.0)));
+        if entry["type"] == "chat"
+            && entry
+                .pointer("/api/chat-completions")
+                .is_some_and(|v| v.is_object())
+            && zero("/cost/text/input/price")
+            && zero("/cost/text/output/price")
+            && no_paid_cache
+            && let Some(id) = entry["id"].as_str()
+        {
+            push_unique_model(&mut seen, &mut models, id);
+        }
+    }
+    Some(models)
+}
+
+pub(crate) fn tencent_config_models(body: &str) -> Vec<String> {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) else {
+        return vec![];
+    };
+    if payload["code"].as_i64().is_some_and(|code| code != 0) {
+        return vec![];
+    }
+    let list = payload
+        .pointer("/data/models")
+        .or_else(|| payload.get("models"));
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut collect = |item: &serde_json::Value, key: Option<&str>| {
+        let media_only = item["tags"].as_array().is_some_and(|tags| {
+            !tags.is_empty()
+                && tags.iter().all(|tag| {
+                    matches!(
+                        tag.as_str(),
+                        Some(
+                            "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video"
+                        )
+                    )
+                })
+        });
+        if !media_only
+            && let Some(id) = item["id"]
+                .as_str()
+                .or(key)
+                .or_else(|| item["model"].as_str())
+        {
+            push_unique_model(&mut seen, &mut models, id);
+        }
+    };
+    match list {
+        Some(serde_json::Value::Array(items)) => items.iter().for_each(|item| collect(item, None)),
+        Some(serde_json::Value::Object(items)) => items
+            .iter()
+            .for_each(|(key, item)| collect(item, Some(key))),
+        _ => {}
+    }
+    models
+}
+
 pub(crate) fn extract_models_from_body(body: &str) -> Vec<String> {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -582,13 +694,14 @@ pub(crate) fn extract_models_from_body(body: &str) -> Vec<String> {
         }
     }
 
-    // Ollama (/api/tags) & Gemini (/v1beta/models): { "models": [ { "name": "..." } ] }
+    // Ollama and Gemini use a models array; Codex identifies its entries by slug.
     if let Some(arr) = json.get("models").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(name) = item
                 .get("name")
                 .or_else(|| item.get("id"))
                 .or_else(|| item.get("model"))
+                .or_else(|| item.get("slug"))
                 .and_then(|v| v.as_str())
             {
                 push_unique_model(&mut seen, &mut models, name);

@@ -13,6 +13,7 @@ categories.workspace = true
 ur-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+jsonc-parser = { version = "0.34.2", features = ["cst"] }
 dirs = { workspace = true }
 which = { workspace = true }
 tracing = { workspace = true }

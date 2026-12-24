@@ -946,8 +946,128 @@ async fn utility_models_count_tokens_health_and_embedded_console_ui() {
     let ui_html = ui_resp.text().await.expect("read /ui HTML");
     assert!(ui_html.contains("Ultimate Router"));
     assert!(ui_html.contains("/api/v1/status"));
+    let icons = client
+        .get(format!("{gw_url}/ui/provider-icons.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(icons.status(), StatusCode::OK);
+    assert_eq!(icons.headers()["content-type"], "image/svg+xml");
+    assert!(
+        icons
+            .text()
+            .await
+            .unwrap()
+            .contains("id=\"provider-openai\"")
+    );
 
     server.stop().await.expect("stop gateway");
+}
+
+#[tokio::test]
+async fn connecting_a_provider_updates_the_shared_agent_model_picker() {
+    let upstream = start_mock_upstream().await;
+    let (server, state, gw_url) = spawn_gateway(UltimateConfig::default()).await;
+    let client = reqwest::Client::new();
+    client
+        .post(format!("{gw_url}/api/v1/providers/accounts"))
+        .json(&json!({
+            "id": "new-openai",
+            "provider_id": "openai",
+            "base_url_override": format!("{}/v1", upstream.base_url()),
+            "api_key": "sk-test",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Discovery is asynchronous on connect. Wait for the inventory, not a fixed delay.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let accounts = state.current_config().providers;
+            let account = accounts.iter().find(|a| a.id == "new-openai").unwrap();
+            assert!(
+                account.models.is_empty(),
+                "discovery must not create an allowlist"
+            );
+            if state.discovered_models(account).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let agents: Value = client
+        .get(format!("{gw_url}/api/v1/agents"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let provider = agents["model_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "openai")
+        .unwrap();
+    assert_eq!(provider["models"], json!(["gpt-4o-mock"]));
+    let models: Value = client
+        .get(format!("{gw_url}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "openai/gpt-4o-mock")
+    );
+    let refreshed: Value = client
+        .post(format!("{gw_url}/api/v1/providers/openai/refresh-models"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed["results"][0]["discovered_models"],
+        json!(["gpt-4o-mock"])
+    );
+    for agent in ["opencode", "codex", "claude-code"] {
+        let preview: Value = client
+            .post(format!("{gw_url}/api/v1/agents/{agent}/setup"))
+            .json(&json!({
+                "model": "openai/gpt-4o-mock", "dry_run": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            preview["snippet"]
+                .to_string()
+                .contains("openai/gpt-4o-mock"),
+            "{preview}"
+        );
+    }
+    server.stop().await.unwrap();
+    upstream.stop();
 }
 
 // ── Test 6: Management API, API Key Auth Enforcement, CCR Import, Archive, SSE ─

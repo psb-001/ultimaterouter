@@ -2,6 +2,7 @@
 //! enforcement, and Axum HTTP server startup/graceful shutdown (`start_server`).
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +19,10 @@ use ur_core::{
     ApiKeyPolicy, AuthKind, Capability, CircuitState, GatewayStatus, LiveEvent,
     ProviderAccountConfig, ProviderCategory, UltimateConfig, UrError, UrResult, WireFormat,
 };
-use ur_providers::{DynamicProviderRegistry, ProviderSpec, infer_custom_provider_spec};
+use ur_providers::{
+    ConnectionTestResult, DynamicProviderRegistry, ProviderSpec, infer_custom_provider_spec,
+    test_provider_connection,
+};
 use ur_routing::RoutingEngine;
 use ur_storage::Storage;
 use ur_translators::ThinkingSignatureCache;
@@ -87,7 +91,8 @@ impl GatewayState {
     /// initialize the routing engine, provider catalog, and HTTP client.
     pub fn open(db_path: &Path) -> UrResult<Self> {
         let storage = Storage::open(db_path)?;
-        let config = storage.load_config()?;
+        let mut config = storage.load_config()?;
+        migrate_opencode_free_defaults(&storage, &mut config)?;
         Self::from_storage(storage, config)
     }
 
@@ -259,6 +264,52 @@ impl GatewayState {
             return Some(spec);
         }
         synthesize_custom_spec(provider_id, account)
+    }
+
+    /// Keep discovered inventory separate from the account's explicit model allowlist.
+    pub fn discovered_models(&self, account: &ProviderAccountConfig) -> Option<Vec<String>> {
+        let value = self.storage.kv_get(&provider_models_key(account)).ok()??;
+        serde_json::from_str(&value).ok()
+    }
+
+    pub async fn refresh_provider_models(
+        &self,
+        account: &ProviderAccountConfig,
+    ) -> ConnectionTestResult {
+        let Some(spec) = self.resolve_provider_spec(&account.provider_id, Some(account)) else {
+            return ConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                status_code: None,
+                discovered_models: Vec::new(),
+                message: format!("No endpoint is configured for {}", account.label),
+            };
+        };
+        let mut result = test_provider_connection(&self.http_client, &spec, account).await;
+        let authoritative_empty =
+            result.ok && spec.id == "opencode" && account.base_url_override.is_none();
+        if (!result.discovered_models.is_empty() || authoritative_empty)
+            && self.discovered_models(account).as_ref() != Some(&result.discovered_models)
+            && self
+                .storage
+                .get_provider_account(&account.id)
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(account)
+        {
+            let models =
+                serde_json::to_string(&result.discovered_models).expect("model IDs serialize");
+            if let Err(err) = self.storage.kv_set(&provider_models_key(account), &models) {
+                result.ok = false;
+                result.message = format!("Could not save discovered models: {err}");
+            } else {
+                self.emit_event(LiveEvent::ConfigReloaded {
+                    timestamp: Utc::now(),
+                });
+            }
+        }
+        result
     }
 
     /// Enforce an issued [`ApiKeyPolicy`]'s allowed models, allowed providers, RPM limit,
@@ -498,6 +549,85 @@ fn build_http_client(config: &UltimateConfig) -> UrResult<reqwest::Client> {
     builder
         .build()
         .map_err(|e| UrError::internal(format!("failed to build HTTP client: {e}")))
+}
+
+fn migrate_opencode_free_defaults(storage: &Storage, config: &mut UltimateConfig) -> UrResult<()> {
+    // Early desktop builds saved this exact default list as if the user had set an allowlist.
+    // Leave custom accounts, endpoints and edited lists untouched.
+    for account in &mut config.providers {
+        if account.provider_id == "opencode"
+            && account.id == "acct-opencode-opencode-free"
+            && account
+                .base_url_override
+                .as_deref()
+                .is_none_or(|url| url == "https://opencode.ai")
+            && account.models
+                == [
+                    "muse-spark-1.2-contributor-free",
+                    "muse-spark-1.3-contributor-free",
+                    "union-alpha",
+                    "jev-1.13-free",
+                ]
+        {
+            account.models.clear();
+            account.base_url_override = None;
+            storage.upsert_provider_account(account)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_opencode_seed_does_not_block_live_models_but_edited_lists_survive() {
+    let storage = Storage::open_in_memory().unwrap();
+    let mut seed = ProviderAccountConfig {
+        id: "acct-opencode-opencode-free".into(),
+        provider_id: "opencode".into(),
+        models: [
+            "muse-spark-1.2-contributor-free",
+            "muse-spark-1.3-contributor-free",
+            "union-alpha",
+            "jev-1.13-free",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..Default::default()
+    };
+    let mut edited = seed.clone();
+    edited.id = "another-opencode".into();
+    let mut config = UltimateConfig {
+        providers: vec![seed.clone(), edited.clone()],
+        ..Default::default()
+    };
+    storage.save_config(&config, None).unwrap();
+    migrate_opencode_free_defaults(&storage, &mut config).unwrap();
+    assert!(config.providers[0].models.is_empty());
+    assert_eq!(config.providers[1], edited);
+    assert!(
+        storage
+            .get_provider_account(&seed.id)
+            .unwrap()
+            .unwrap()
+            .models
+            .is_empty()
+    );
+    seed.models.push("manually-added".into());
+    config.providers[0] = seed.clone();
+    migrate_opencode_free_defaults(&storage, &mut config).unwrap();
+    assert_eq!(config.providers[0], seed);
+}
+
+fn provider_models_key(account: &ProviderAccountConfig) -> String {
+    // The endpoint can contain credentials. Keep identifying URL bytes out of KV keys.
+    let mut hasher = DefaultHasher::new();
+    (
+        &account.provider_id,
+        &account.base_url_override,
+        account.wire_format_override,
+    )
+        .hash(&mut hasher);
+    format!("provider-models:{}:{:016x}", account.id, hasher.finish())
 }
 
 fn synthesize_custom_spec(

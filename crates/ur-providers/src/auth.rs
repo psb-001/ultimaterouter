@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ur_core::{ProviderAccountConfig, UrError, UrResult};
+use ur_core::{AuthKind, ProviderAccountConfig, UrError, UrResult};
 
 use crate::catalog::{OAuthMetadata, ProviderSpec};
 
@@ -83,6 +83,51 @@ pub enum DeviceCodePollStatus {
     Authorized(OAuthTokenResponse),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthLoginFlow {
+    Browser,
+    DeviceCode,
+    BrowserPolling,
+}
+
+impl OAuthLoginFlow {
+    pub fn uses_polling(self) -> bool {
+        matches!(self, Self::DeviceCode | Self::BrowserPolling)
+    }
+}
+
+impl OAuthLoginFlow {
+    pub fn for_provider(spec: &ProviderSpec) -> Option<Self> {
+        let oauth = spec.oauth.as_ref()?;
+        let valid_endpoint = |raw: Option<&str>| {
+            raw.and_then(|url| url::Url::parse(url).ok())
+                .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some())
+        };
+        if crate::tencent_login::supports(spec) {
+            return (valid_endpoint(oauth.device_url.as_deref())
+                && valid_endpoint(oauth.token_url.as_deref()))
+            .then_some(Self::BrowserPolling);
+        }
+        if oauth
+            .client_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+            || !valid_endpoint(oauth.token_url.as_deref())
+        {
+            return None;
+        }
+        let device = valid_endpoint(oauth.device_url.as_deref());
+        let browser = valid_endpoint(oauth.auth_url.as_deref());
+        if device && (spec.auth_kind == AuthKind::OAuthDeviceCode || !browser) {
+            Some(Self::DeviceCode)
+        } else if browser && spec.auth_kind != AuthKind::OAuthDeviceCode {
+            Some(Self::Browser)
+        } else {
+            None
+        }
+    }
+}
+
 fn default_device_expires_in() -> u64 {
     DEFAULT_DEVICE_EXPIRES_IN_SECS
 }
@@ -113,12 +158,14 @@ pub fn generate_oauth_state() -> String {
 
 /// Build the default local loopback redirect URI for a provider's OAuth callback port.
 pub fn default_redirect_uri(spec: &ProviderSpec) -> String {
-    let port = spec
-        .oauth
-        .as_ref()
+    let oauth = spec.oauth.as_ref();
+    let port = oauth
         .and_then(|o| o.callback_port)
         .unwrap_or(DEFAULT_OAUTH_CALLBACK_PORT);
-    format!("http://127.0.0.1:{port}/callback")
+    let path = oauth
+        .and_then(|o| o.callback_path.as_deref())
+        .unwrap_or("/callback");
+    format!("http://127.0.0.1:{port}{path}")
 }
 
 /// Construct an RFC 7636 S256 PKCE challenge and complete authorization URL for `spec`.
@@ -251,6 +298,9 @@ pub async fn refresh_oauth_token(
     if refresh_token.is_empty() {
         return Err(UrError::validation("OAuth refresh_token is empty"));
     }
+    if spec.id == "workbuddy" {
+        return crate::tencent_login::refresh_workbuddy(client, spec, refresh_token).await;
+    }
 
     let mut params: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
@@ -275,6 +325,9 @@ pub async fn start_device_code_flow(
     client: &reqwest::Client,
     spec: &ProviderSpec,
 ) -> UrResult<DeviceCodeResponse> {
+    if crate::tencent_login::supports(spec) {
+        return crate::tencent_login::start(client, spec).await;
+    }
     let oauth = require_oauth(spec)?;
     let device_url = oauth
         .device_url
@@ -338,6 +391,9 @@ pub async fn poll_device_code_once(
     let device_code = device_code.trim();
     if device_code.is_empty() {
         return Err(UrError::validation("OAuth device_code is empty"));
+    }
+    if crate::tencent_login::supports(spec) {
+        return crate::tencent_login::poll(client, spec, device_code).await;
     }
 
     let mut params: Vec<(&str, &str)> = vec![
@@ -410,30 +466,29 @@ pub async fn poll_device_code_token(
     let mut interval_secs = device.interval.max(1);
 
     loop {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(Duration::from_secs(interval_secs).min(remaining)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(UrError::auth(format!(
                 "device code authorization timed out after {}s for provider '{}'",
                 device.expires_in, spec.id
             )));
         }
 
-        match poll_device_code_once(client, spec, &device.device_code).await? {
+        let result = tokio::time::timeout(
+            remaining,
+            poll_device_code_once(client, spec, &device.device_code),
+        )
+        .await
+        .map_err(|_| UrError::auth("device code authorization expired"))??;
+        match result {
             DeviceCodePollStatus::Authorized(token) => return Ok(token),
             DeviceCodePollStatus::Pending => {}
             DeviceCodePollStatus::SlowDown { extra_secs } => {
                 interval_secs = interval_secs.saturating_add(extra_secs.max(5));
             }
         }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(UrError::auth(format!(
-                "device code authorization expired for provider '{}'",
-                spec.id
-            )));
-        }
-
-        tokio::time::sleep(Duration::from_secs(interval_secs).min(remaining)).await;
     }
 }
 
@@ -530,7 +585,7 @@ async fn send_oauth_form_or_json(
 
     req.send()
         .await
-        .map_err(|e| UrError::auth(format!("OAuth HTTP request to '{url}' failed: {e}")))
+        .map_err(|e| UrError::auth(format!("OAuth HTTP request failed: {}", e.without_url())))
 }
 
 async fn parse_token_response(

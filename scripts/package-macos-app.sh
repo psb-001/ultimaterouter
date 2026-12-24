@@ -85,7 +85,7 @@ fi
 
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
-    VERSION="${VERSION:-1.0.0}"
+    VERSION="${VERSION:-1.0.1}"
 fi
 
 APP_DIR="${OUTPUT_DIR}/${APP_NAME}.app"

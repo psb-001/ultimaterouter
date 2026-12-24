@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-25
+
+Patch release focused on desktop sign-in, saved agent setups, and accurate installation detection.
+
+### Fixed
+- **Saved agent setup survives restarts**: `ur-desktop` now persists the per-agent provider/model target and last used target in desktop SQLite KV, loads them on startup snapshots, and hydrates the Agents pickers and Save setup action on a fresh launch.
+- **Accurate "Installed" detection**: `ur-agents` now requires a real executable binary, desktop app bundle executable, or editor extension manifest. Config files and leftover folders are reported as **Config only** and never as installed.
+- **Pi launch command selects the saved model**: copied Pi command includes `--provider ultimate-router --model '<model>'`; saved model is read back from `~/.pi/agent/models.json`. OpenCode JSONC patching preserves comments and existing models.
+- **Provider auth and headers**: refined OAuth metadata handling, browser/device-code sign-in flows, Tencent login support, and upstream header construction; `ur providers oauth` no longer overstates supported flows.
+- **Gateway and console**: management, inference, and embedded Kumo console fixes; refreshed provider catalog and offline monochrome provider icon pack with attribution.
+
+### Added
+- **macOS menu bar status item** with live gateway, usage, CPU, and memory sampling.
+- **Desktop browser sign-in loopback** and desktop OAuth wiring in `ur-desktop`.
+- **Provider icon pack** (`provider_icons.json`) shared by desktop and web console, with license and credit files.
+- **Regression tests** covering saved-setup hydration, KV round-trip, fresh Agents render, Pi snippet/readback, config-only detection, and gateway/provider behavior (181 workspace tests passing).
+
 ## [1.0.0] - 2026-12-20
 
 Initial flagship release of **Ultimate Router** — a pure native Rust (Edition 2024, 9-crate workspace) LLM routing gateway, protocol translator, coding-agent manager, MCP/A2A ToolHub, Kumo Web Console, and GPU-rendered Rune Desktop Studio.
@@ -64,5 +81,6 @@ Initial flagship release of **Ultimate Router** — a pure native Rust (Edition 
 - **Cloudflare Kumo + Emil Kowalski Design & Motion System**: 7-tier luminance surfaces in Light and Dark modes, Cobalt/Orange split brand identity, strict 400/500/600 weight discipline with tabular numerals, concentric `LayerCard` geometry, critically damped springs, and reduced-motion support.
 - **Deterministic Headless Verification**: 11 demo-seeded studio scenes (`overview`, `providers`, `routing`, `combos`, `agents`, `fusion`, `logs`, `usage`, `keys`, `settings`, `palette`) verifiable via Rune's `--tree`, `--snap`, `--crop`, `--script`, and `--tree-at` with `strict_keys(true)`.
 
-[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/psb-001/ultimaterouter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/psb-001/ultimaterouter/releases/tag/v1.0.0

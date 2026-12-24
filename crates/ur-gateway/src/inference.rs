@@ -689,10 +689,18 @@ fn collect_available_models(state: &GatewayState) -> Vec<(String, String)> {
             push_model(model.clone(), owner.clone());
             push_model(format!("{}/{}", acc.provider_id, model), owner.clone());
         }
-        if let Some(spec) = state.resolve_provider_spec(&acc.provider_id, Some(acc)) {
-            for model in &spec.default_models {
-                push_model(model.clone(), spec.id.clone());
-                push_model(format!("{}/{}", spec.id, model), spec.id.clone());
+        if acc.models.is_empty() || acc.models.iter().any(|model| model == "*") {
+            let defaults = state
+                .discovered_models(acc)
+                .or_else(|| {
+                    state
+                        .resolve_provider_spec(&acc.provider_id, Some(acc))
+                        .map(|spec| spec.default_models)
+                })
+                .unwrap_or_default();
+            for model in defaults {
+                push_model(model.clone(), owner.clone());
+                push_model(format!("{owner}/{model}"), owner.clone());
             }
         }
     }

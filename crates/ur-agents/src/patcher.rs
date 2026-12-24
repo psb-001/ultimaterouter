@@ -13,6 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use ur_core::{UrError, UrResult};
@@ -166,6 +168,9 @@ pub fn generate_agent_snippet(
     let shell_exports = format_shell_exports(&env_vars);
 
     let launch_command = spec.launch_command.map(|cmd| {
+        if spec.id == "pi" && clean_model.is_some() {
+            return format!("{cmd} --provider ultimate-router --model {}", shell_quote(effective_model));
+        }
         if env_vars.is_empty() {
             cmd.to_string()
         } else {
@@ -632,32 +637,51 @@ fn patch_opencode_json(
     endpoints: &NormalizedEndpoints,
     model: &str,
 ) -> UrResult<String> {
-    let mut root = parse_json_object(existing, "~/.config/opencode/opencode.json")?;
-    root.entry("$schema".to_string())
-        .or_insert_with(|| Value::String("https://opencode.ai/config.json".into()));
+    let doc = CstRootNode::parse(existing.unwrap_or("{\n}\n"), &ParseOptions::default()).map_err(
+        |err| UrError::config(format!("OpenCode config is not valid JSON/JSONC: {err}")),
+    )?;
+    let root = doc
+        .object_value_or_create()
+        .ok_or_else(|| UrError::config("OpenCode config must contain a JSON object"))?;
 
-    let providers = ensure_object_field(&mut root, "provider");
-    providers.insert(
-        "ultimate-router".into(),
-        json!({
-            "npm": "@ai-sdk/openai-compatible",
-            "name": "Ultimate Router",
-            "options": {
-                "baseURL": endpoints.openai,
-                "apiKey": endpoints.api_key,
-            },
-            "models": {
-                model: {
-                    "name": model,
-                }
-            }
-        }),
-    );
-    root.insert(
-        "model".into(),
-        Value::String(format!("ultimate-router/{model}")),
-    );
-    format_json_pretty(root)
+    // OpenCode 2 can read legacy provider entries. Keep that format for a new file
+    // and add a native entry when the user's file already uses the V2 provider map.
+    let v2 = root.get("providers").is_some();
+    if root.get("$schema").is_none() {
+        set_opencode_string(&root, "$schema", "https://opencode.ai/config.json");
+    }
+    let providers = root.object_value_or_set(if v2 { "providers" } else { "provider" });
+    let router = providers.object_value_or_set("ultimate-router");
+    set_opencode_string(&router, "name", "Ultimate Router");
+    if v2 {
+        set_opencode_string(
+            &router,
+            "package",
+            "@opencode/ai/providers/openai-compatible",
+        );
+    } else {
+        set_opencode_string(&router, "npm", "@ai-sdk/openai-compatible");
+    }
+    let settings = router.object_value_or_set(if v2 { "settings" } else { "options" });
+    set_opencode_string(&settings, "baseURL", &endpoints.openai);
+    set_opencode_string(&settings, "apiKey", &endpoints.api_key);
+    let entry = router
+        .object_value_or_set("models")
+        .object_value_or_set(model);
+    if entry.get("name").is_none() {
+        set_opencode_string(&entry, "name", model);
+    }
+    set_opencode_string(&root, "model", &format!("ultimate-router/{model}"));
+    Ok(doc.to_string())
+}
+
+fn set_opencode_string(object: &CstObject, key: &str, value: &str) {
+    let value = CstInputValue::String(value.to_string());
+    if let Some(prop) = object.get(key) {
+        prop.set_value(value);
+    } else {
+        object.append(key, value);
+    }
 }
 
 fn patch_gemini_cli_json(

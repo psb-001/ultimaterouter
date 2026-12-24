@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use indexmap::IndexMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use ur_core::{AuthKind, Capability, ProviderCategory, WireFormat};
+use ur_core::{AuthKind, Capability, ProviderAccountConfig, ProviderCategory, WireFormat};
 
 /// Embedded raw JSON catalog of all built-in providers.
 const PROVIDERS_CATALOG_JSON: &str = include_str!("../data/providers_catalog.json");
@@ -30,6 +30,8 @@ pub struct OAuthMetadata {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_path: Option<String>,
 }
 
 /// Complete specification of a provider entry matching all 18 fields in `providers_catalog.json`.
@@ -101,6 +103,82 @@ impl ProviderSpec {
                 .iter()
                 .any(|alias| alias.eq_ignore_ascii_case(needle))
     }
+}
+
+/// Model choices for a provider with at least one enabled account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfiguredModelProvider {
+    pub id: String,
+    pub name: String,
+    pub models: Vec<String>,
+    pub accepts_custom_model: bool,
+}
+
+impl ConfiguredModelProvider {
+    pub fn target(&self, model: &str) -> Option<String> {
+        let model = model.trim();
+        (!model.is_empty()
+            && model != "*"
+            && !model.chars().any(char::is_whitespace)
+            && (self.accepts_custom_model || self.models.iter().any(|id| id == model)))
+        .then(|| format!("{}/{model}", self.id))
+    }
+}
+
+pub fn configured_model_providers(
+    accounts: &[ProviderAccountConfig],
+    mut live_models: impl FnMut(&ProviderAccountConfig) -> Option<Vec<String>>,
+) -> Vec<ConfiguredModelProvider> {
+    let registry = ProviderRegistry::global();
+    let mut choices = IndexMap::<String, ConfiguredModelProvider>::new();
+    for account in accounts.iter().filter(|account| account.enabled) {
+        let spec = registry.get(&account.provider_id);
+        if spec.is_some_and(|spec| {
+            matches!(
+                spec.category,
+                ProviderCategory::Search
+                    | ProviderCategory::Audio
+                    | ProviderCategory::Image
+                    | ProviderCategory::Video
+                    | ProviderCategory::Embedding
+                    | ProviderCategory::System
+            ) && !spec.capabilities.contains(&Capability::Chat)
+        }) {
+            continue;
+        }
+        let id = spec.map_or(account.provider_id.as_str(), |spec| spec.id.as_str());
+        let choice = choices
+            .entry(id.to_string())
+            .or_insert_with(|| ConfiguredModelProvider {
+                id: id.to_string(),
+                name: spec.map_or_else(|| account.label.clone(), |spec| spec.name.clone()),
+                models: Vec::new(),
+                accepts_custom_model: false,
+            });
+        let unrestricted =
+            account.models.is_empty() || account.models.iter().any(|id| id.trim() == "*");
+        choice.accepts_custom_model |= unrestricted;
+        let live = unrestricted.then(|| live_models(account)).flatten();
+        let suggestions = if unrestricted {
+            live.as_deref()
+                .or_else(|| spec.map(|s| s.default_models.as_slice()))
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
+        let models = account.models.iter().chain(suggestions);
+        for id in models
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && *id != "*")
+        {
+            if !choice.models.iter().any(|existing| existing == id) {
+                choice.models.push(id.to_string());
+            }
+        }
+    }
+    let mut choices: Vec<_> = choices.into_values().collect();
+    choices.sort_by_cached_key(|provider| provider.name.to_lowercase());
+    choices
 }
 
 /// Flattened catalog model listing entry spanning a provider and one of its default models.

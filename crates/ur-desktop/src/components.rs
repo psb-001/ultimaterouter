@@ -179,31 +179,20 @@ pub fn kpi_card(
     delta: Option<(&str, StatusTone)>,
     accent: Color,
 ) -> El {
-    let mut header_row = row()
+    let header_row = row()
         .w_full()
         .items_center()
-        .justify_between()
-        .gap(8.0)
+        .gap(7.0)
+        .child(el().size(6.0, 6.0).radius(999.0).fill(accent))
         .child(
-            row()
-                .items_center()
-                .gap(7.0)
+            text(label)
+                .font(ty::CAPTION_MEDIUM)
+                .color(t.text_subtle)
                 .min_w(0.0)
-                .shrink()
-                .child(el().size(6.0, 6.0).radius(999.0).fill(accent))
-                .child(
-                    text(label)
-                        .font(ty::CAPTION_MEDIUM)
-                        .color(t.text_subtle)
-                        .single_line(),
-                ),
+                .truncate(),
         );
 
-    if let Some((delta_text, tone)) = delta {
-        header_row = header_row.child(status_pill(k, t, delta_text, tone));
-    }
-
-    col()
+    let mut card = col()
         .w_full()
         .fill(t.base)
         .radius(k.radius.lg)
@@ -222,8 +211,12 @@ pub fn kpi_card(
             text(value.into())
                 .font(tabular(ty::H1))
                 .color(t.text_strong)
-                .single_line(),
-        )
+                .truncate(),
+        );
+    if let Some((delta_text, tone)) = delta {
+        card = card.child(row().child(status_pill(k, t, delta_text, tone)));
+    }
+    card
 }
 
 /// Kumo tinted rounded-full status pill with a crisp 6px status indicator dot and tabular-numeral
@@ -425,6 +418,31 @@ pub fn normalize_provider_slug(slug: &str) -> Cow<'_, str> {
     }
 }
 
+fn register_provider_icon_pack() -> &'static Result<usize, String> {
+    static PACK: std::sync::OnceLock<Result<usize, String>> = std::sync::OnceLock::new();
+    PACK.get_or_init(|| {
+        rune_theme_opencode::provider_icons::register_provider_icons_json(
+            ur_providers::icons::PROVIDER_ICON_PACK,
+        )
+        .map_err(|err| {
+            eprintln!("Could not register bundled provider marks: {err}");
+            err.to_string()
+        })
+    })
+}
+
+fn resolve_provider_icon(slug: &str, normalized: &str) -> Option<&'static rune::Icon> {
+    let _ = register_provider_icon_pack();
+    let named = rune_theme_opencode::provider_icons::named;
+    let catalog_key = ur_providers::ProviderRegistry::global()
+        .get(slug)
+        .and_then(ur_providers::icons::provider_icon_key);
+    catalog_key
+        .and_then(named)
+        .or_else(|| named(slug))
+        .or_else(|| named(normalized))
+}
+
 fn provider_monogram(provider_name: &str, icon_slug: &str) -> String {
     let source = if !provider_name.trim().is_empty() {
         provider_name.trim()
@@ -482,7 +500,7 @@ pub fn provider_icon_el(
         .border(1.0, t.hairline)
         .center();
 
-    if let Some(svg) = rune_theme_opencode::provider_icons::named(normalized.as_ref()) {
+    if let Some(svg) = resolve_provider_icon(icon_slug, normalized.as_ref()) {
         let glyph_size = (tile_size * 0.62).round().max(11.0);
         let mut mark = icon(svg, glyph_size).color(t.text_default);
         // Protect dark-mode contrast for catalog marks authored with hardcoded black fills.
@@ -816,6 +834,32 @@ mod tests {
                 "normalized slug {expected:?} must exist in opencode provider_icons catalog"
             );
         }
+    }
+
+    #[test]
+    fn bundled_provider_marks_validate_in_rune() {
+        assert!(register_provider_icon_pack().as_ref().unwrap() > &0);
+        let workbuddy = resolve_provider_icon("workbuddy", "workbuddy").unwrap();
+        let codebuddy = resolve_provider_icon("codebuddy-intl", "codebuddy-intl").unwrap();
+        assert_eq!(workbuddy.name, "workbuddy");
+        assert_eq!(codebuddy.name, "codebuddy");
+        assert_ne!(workbuddy.body, codebuddy.body);
+        for provider in [
+            "codex",
+            "github",
+            "antigravity",
+            "minimax-code-global",
+            "kiro",
+        ] {
+            assert!(
+                resolve_provider_icon(provider, provider).is_some(),
+                "missing {provider}"
+            );
+        }
+        assert!(
+            resolve_provider_icon("my-private-custom-provider", "my-private-custom-provider")
+                .is_none()
+        );
     }
 
     #[test]

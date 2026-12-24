@@ -37,8 +37,8 @@ use ur_core::{
     UltimateConfig, UrError, WireFormat, import_ccr_config,
 };
 use ur_providers::{
-    LocalCredentialDiscovery, ProviderSpec, build_pkce_authorize_url, default_redirect_uri,
-    start_device_code_flow, test_provider_connection,
+    LocalCredentialDiscovery, OAuthLoginFlow, ProviderSpec, build_pkce_authorize_url,
+    default_redirect_uri, start_device_code_flow,
 };
 use ur_routing::{ExecutionMode, RouteInput};
 use ur_storage::{redact_config_secrets, redact_provider_account, redact_secret};
@@ -54,6 +54,7 @@ pub fn management_router() -> Router<GatewayState> {
     Router::new()
         // Embedded Kumo Web Console
         .route("/ui", get(handle_ui))
+        .route("/ui/provider-icons.svg", get(handle_provider_icons))
         // Gateway live status
         .route("/api/v1/status", get(handle_status))
         // Providers catalog, accounts, testing, custom nodes, OAuth, discovery
@@ -67,6 +68,7 @@ pub fn management_router() -> Router<GatewayState> {
             "/api/v1/providers/accounts/{id}/test",
             post(handle_test_account),
         )
+        .route("/api/v1/providers/{id}/refresh-models", post(handle_refresh_models))
         .route("/api/v1/providers/custom", post(handle_register_custom))
         .route("/api/v1/providers/oauth/start", post(handle_oauth_start))
         .route("/api/v1/providers/discover", get(handle_discover_providers))
@@ -138,6 +140,18 @@ async fn handle_ui() -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
+}
+
+async fn handle_provider_icons() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        ur_providers::icons::provider_icon_sprite(),
+    )
+        .into_response()
 }
 
 // ── Gateway Status ─────────────────────────────────────────────────────────────
@@ -287,17 +301,14 @@ async fn handle_list_providers(
     let mut redacted_accounts = Vec::with_capacity(cfg.providers.len());
 
     for acc in &cfg.providers {
-        let canonical = state
-            .providers
-            .get(&acc.provider_id)
-            .map(|s| s.id)
-            .unwrap_or_else(|| acc.provider_id.clone());
-        let provider_name = state
-            .providers
-            .get(&acc.provider_id)
-            .map(|s| s.name)
-            .unwrap_or_else(|| acc.provider_id.clone());
-        let canonical_lower = canonical.to_ascii_lowercase();
+        let spec = state.providers.get(&acc.provider_id);
+        let provider_name = spec
+            .as_ref()
+            .map_or(acc.provider_id.as_str(), |s| s.name.as_str());
+        let canonical_lower = spec
+            .as_ref()
+            .map_or(acc.provider_id.as_str(), |s| s.id.as_str())
+            .to_ascii_lowercase();
         configured_provider_ids.insert(canonical_lower.clone());
 
         let redacted = redact_provider_account(acc);
@@ -315,6 +326,13 @@ async fn handle_list_providers(
         if let Some(obj) = acc_val.as_object_mut() {
             obj.insert("name".to_string(), json!(redacted.label));
             obj.insert("provider_name".to_string(), json!(provider_name));
+            obj.insert(
+                "icon_key".to_string(),
+                json!(
+                    spec.as_ref()
+                        .and_then(ur_providers::icons::provider_icon_key)
+                ),
+            );
             obj.insert("auth_type".to_string(), json!(auth_type));
             if let Some(base) = &redacted.base_url_override {
                 obj.insert("base_url".to_string(), json!(base));
@@ -357,6 +375,10 @@ async fn handle_list_providers(
             let mut v = serde_json::to_value(&spec).unwrap_or_else(|_| json!({}));
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("configured".to_string(), json!(is_configured));
+                obj.insert(
+                    "icon_key".to_string(),
+                    json!(ur_providers::icons::provider_icon_key(&spec)),
+                );
                 obj.insert("protocol".to_string(), json!(protocol));
                 obj.insert("model_count".to_string(), json!(model_count));
                 obj.insert("models".to_string(), json!(models_clone));
@@ -385,6 +407,8 @@ async fn handle_list_providers(
 
 #[derive(Debug, Deserialize)]
 struct UpsertAccountPayload {
+    #[serde(default)]
+    refresh_models: Option<bool>,
     #[serde(default)]
     id: Option<String>,
     provider_id: String,
@@ -417,7 +441,7 @@ struct UpsertAccountPayload {
     #[serde(default)]
     cookie: Option<String>,
     #[serde(default)]
-    models: Vec<String>,
+    models: Option<Vec<String>>,
     #[serde(default)]
     custom_transformers: Vec<String>,
     #[serde(default)]
@@ -467,6 +491,7 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
     let base_url_override = payload
         .base_url_override
         .or(payload.base_url)
+        .or_else(|| existing.as_ref().and_then(|e| e.base_url_override.clone()))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
@@ -506,8 +531,7 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
             .unwrap_or_else(|| existing.as_ref().map(|e| e.weight).unwrap_or(1))
             .max(1),
         api_key,
-        base_url_override: base_url_override
-            .or_else(|| existing.as_ref().and_then(|e| e.base_url_override.clone())),
+        base_url_override,
         wire_format_override: payload
             .wire_format_override
             .or_else(|| existing.as_ref().and_then(|e| e.wire_format_override)),
@@ -525,14 +549,12 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
             .oauth_expires_at
             .or_else(|| existing.as_ref().and_then(|e| e.oauth_expires_at)),
         cookie,
-        models: if payload.models.is_empty() {
+        models: payload.models.unwrap_or_else(|| {
             existing
                 .as_ref()
                 .map(|e| e.models.clone())
                 .unwrap_or_default()
-        } else {
-            payload.models
-        },
+        }),
         custom_transformers: if payload.custom_transformers.is_empty() {
             existing
                 .as_ref()
@@ -557,6 +579,13 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
     }
     if let Err(err) = state.reload_config() {
         return err_response(err);
+    }
+    if account.enabled && payload.refresh_models.unwrap_or(true) {
+        let state = state.clone();
+        let account = account.clone();
+        tokio::spawn(async move {
+            state.refresh_provider_models(&account).await;
+        });
     }
 
     let redacted = redact_provider_account(&account);
@@ -593,12 +622,33 @@ async fn handle_test_account(
         Err(err) => return err_response(err),
     };
 
-    let Some(spec) = state.resolve_provider_spec(&account.provider_id, Some(&account)) else {
-        return err_response(UrError::provider_not_found(&account.provider_id));
-    };
-
-    let result = test_provider_connection(&state.http_client, &spec, &account).await;
+    let result = state.refresh_provider_models(&account).await;
     ok_json(result)
+}
+
+async fn handle_refresh_models(
+    State(state): State<GatewayState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let accounts = state
+        .current_config()
+        .providers
+        .into_iter()
+        .filter(|account| {
+            account.enabled
+                && state
+                    .providers
+                    .get(&account.provider_id)
+                    .map_or_else(|| account.provider_id == id, |spec| spec.id == id)
+        });
+    let mut results = Vec::new();
+    for account in accounts {
+        results.push(state.refresh_provider_models(&account).await);
+    }
+    if results.is_empty() {
+        return not_found_response("No enabled accounts for this provider");
+    }
+    ok_json(json!({ "results": results }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -784,6 +834,8 @@ async fn handle_register_custom(State(state): State<GatewayState>, body: Bytes) 
         }
         let _ = state.reload_config();
         created_account = Some(redact_provider_account(&acc));
+        let state = state.clone();
+        tokio::spawn(async move { state.refresh_provider_models(&acc).await });
     }
 
     ok_json(json!({
@@ -825,7 +877,7 @@ async fn handle_oauth_start(State(state): State<GatewayState>, body: Bytes) -> R
     let use_device_code = match requested_flow.as_deref() {
         Some("device") | Some("device_code") | Some("device-code") => true,
         Some("pkce") | Some("authorization_code") => false,
-        _ => spec.supports_device_code() && !spec.supports_oauth_pkce(),
+        _ => OAuthLoginFlow::for_provider(&spec).is_some_and(OAuthLoginFlow::uses_polling),
     };
 
     if use_device_code {
@@ -833,7 +885,7 @@ async fn handle_oauth_start(State(state): State<GatewayState>, body: Bytes) -> R
             Ok(device) => ok_json(json!({
                 "ok": true,
                 "provider_id": spec.id,
-                "flow": "device_code",
+                "flow": if OAuthLoginFlow::for_provider(&spec) == Some(OAuthLoginFlow::BrowserPolling) { "browser_polling" } else { "device_code" },
                 "device": device,
             })),
             Err(err) => err_response(err),
@@ -1588,11 +1640,11 @@ async fn handle_apply_preset(
 async fn handle_list_agents(State(state): State<GatewayState>) -> Response {
     let base_url = state.gateway_base_url();
     let detected = detect_installed_agents_for_gateway(&base_url);
-    let default_key = state
-        .current_config()
-        .server
-        .api_key
-        .unwrap_or_else(|| "ur-local".to_string());
+    let cfg = state.current_config();
+    let model_providers = ur_providers::configured_model_providers(&cfg.providers, |account| {
+        state.discovered_models(account)
+    });
+    let default_key = cfg.server.api_key.unwrap_or_else(|| "ur-local".to_string());
 
     let items: Vec<Value> = detected
         .into_iter()
@@ -1630,6 +1682,7 @@ async fn handle_list_agents(State(state): State<GatewayState>) -> Response {
     ok_json(json!({
         "total": items.len(),
         "gateway_url": base_url,
+        "model_providers": model_providers,
         "items": items,
     }))
 }

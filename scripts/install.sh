@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/psb-001/ultimaterouter/main/scripts/install.sh | sh
 #
 # Environment variables:
-#   UR_VERSION       Release tag to install (default: latest, e.g. v1.0.0)
+#   UR_VERSION       Release tag to install (default: latest, e.g. v1.0.1)
 #   UR_INSTALL_DIR   Destination directory (default: $HOME/.local/bin)
 #   UR_REPO          GitHub repository slug (default: psb-001/ultimaterouter)
 #   UR_SKIP_VERIFY   Set to 1 to skip SHA-256 checksum verification (not recommended)

@@ -2,7 +2,7 @@
 //!
 //! Checks:
 //! 1. Executable binaries via `which::which` plus common user-local bin locations.
-//! 2. Platform desktop application bundles (macOS `.app`, Linux `.desktop`/`/opt`, Windows `Programs`).
+//! 2. Desktop app executables and known editor extension manifests.
 //! 3. Agent configuration directories & config files (e.g. `~/.claude`, `~/.codex`, `~/.config/opencode`).
 //! 4. Whether existing configuration files are already routed through Ultimate Router.
 
@@ -74,10 +74,10 @@ pub fn detect_agent_in_home(
     check_system_paths: bool,
 ) -> DetectedAgent {
     let binary_path = detect_binary(spec, home_dir, check_system_paths);
-    let app_path = detect_desktop_app(spec, home_dir, check_system_paths);
+    let app_path = detect_desktop_app(spec, home_dir, check_system_paths)
+        .or_else(|| detect_editor_extension(spec.id, home_dir));
     let config_path = resolve_agent_config_path(spec, home_dir);
     let config_exists = config_path.as_ref().is_some_and(|p| p.is_file());
-    let marker_dir_exists = detect_config_marker_dir(spec.id, home_dir);
 
     let (pointed_at_router, detected_base_url) = if let Some(ref cfg_path) = config_path {
         if cfg_path.is_file() {
@@ -89,8 +89,7 @@ pub fn detect_agent_in_home(
         (false, None)
     };
 
-    let installed =
-        binary_path.is_some() || app_path.is_some() || config_exists || marker_dir_exists;
+    let installed = binary_path.is_some() || app_path.is_some();
 
     DetectedAgent {
         id: spec.id.to_string(),
@@ -112,6 +111,29 @@ pub fn detect_agent_in_home(
 pub fn resolve_agent_config_path(spec: &AgentSpec, home_dir: &Path) -> Option<PathBuf> {
     // Platform-native overrides for VS Code Copilot & Claude Cowork (3p)
     match spec.id {
+        "pi" if dirs::home_dir().as_deref() == Some(home_dir) => {
+            if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+                return Some(dir.join("models.json"));
+            }
+        }
+        "opencode" => {
+            let config_home = if dirs::home_dir().as_deref() == Some(home_dir) {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            } else {
+                None
+            };
+            let dir = config_home
+                .unwrap_or_else(|| home_dir.join(".config"))
+                .join("opencode");
+            let jsonc = dir.join("opencode.jsonc");
+            return Some(if jsonc.is_file() {
+                jsonc
+            } else {
+                dir.join("opencode.json")
+            });
+        }
         "github-copilot" => {
             #[cfg(target_os = "macos")]
             {
@@ -212,7 +234,7 @@ fn detect_binary(spec: &AgentSpec, home_dir: &Path, check_system_paths: bool) ->
     }
 
     // 2. Check common user-local executable directories
-    let local_bin_dirs: [PathBuf; 6] = [
+    let mut local_bin_dirs = vec![
         home_dir.join(".local").join("bin"),
         home_dir.join(".cargo").join("bin"),
         home_dir.join(".grok").join("bin"),
@@ -224,17 +246,23 @@ fn detect_binary(spec: &AgentSpec, home_dir: &Path, check_system_paths: bool) ->
             .join("bin"),
         home_dir.join("bin"),
     ];
+    #[cfg(unix)]
+    if check_system_paths {
+        local_bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    }
+    #[cfg(not(unix))]
+    let _ = &mut local_bin_dirs;
 
     for bin in &spec.binary_names {
         for dir in &local_bin_dirs {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return Some(candidate);
             }
             #[cfg(target_os = "windows")]
             {
                 let exe = dir.join(format!("{bin}.exe"));
-                if exe.is_file() {
+                if is_executable(&exe) {
                     return Some(exe);
                 }
             }
@@ -242,6 +270,25 @@ fn detect_binary(spec: &AgentSpec, home_dir: &Path, check_system_paths: bool) ->
     }
 
     None
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file() && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ["exe", "com", "bat", "cmd"].iter().any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    })
+}
+
+fn has_app_executable(bundle: &Path) -> bool {
+    fs::read_dir(bundle.join("Contents/MacOS")).is_ok_and(|files| {
+        files.flatten().any(|entry| is_executable(&entry.path()))
+    })
 }
 
 fn detect_desktop_app(
@@ -271,7 +318,7 @@ fn detect_desktop_app(
     // Check ~/Applications/<App>.app first (works across platforms & in temp-home tests)
     for app in app_names {
         let user_app = home_dir.join("Applications").join(app);
-        if user_app.exists() {
+        if has_app_executable(&user_app) {
             return Some(user_app);
         }
     }
@@ -284,7 +331,7 @@ fn detect_desktop_app(
     {
         for app in app_names {
             let sys_app = PathBuf::from("/Applications").join(app);
-            if sys_app.exists() {
+            if has_app_executable(&sys_app) {
                 return Some(sys_app);
             }
         }
@@ -300,10 +347,24 @@ fn detect_desktop_app(
                 .join("share")
                 .join("applications")
                 .join(format!("{slug}.desktop")),
-            PathBuf::from(format!("/opt/{slug}")),
+            PathBuf::from(format!("/opt/{slug}/{slug}")),
         ];
         for candidate in linux_candidates {
-            if candidate.exists() {
+            let valid = if candidate.extension().is_some_and(|ext| ext == "desktop") {
+                fs::read_to_string(&candidate).ok().is_some_and(|data| {
+                    data.lines().find_map(|line| line.strip_prefix("Exec="))
+                        .and_then(|command| {
+                            let command = command.trim_start();
+                            if let Some(quoted) = command.strip_prefix('"') {
+                                quoted.split_once('"').map(|(path, _)| path)
+                            } else { command.split_whitespace().next() }
+                        }).is_some_and(|exe| {
+                            let path = Path::new(exe);
+                            if path.is_absolute() { is_executable(path) } else { which::which(exe).is_ok() }
+                        })
+                })
+            } else { is_executable(&candidate) };
+            if valid {
                 return Some(candidate);
             }
         }
@@ -315,7 +376,10 @@ fn detect_desktop_app(
             for app in app_names {
                 let stem = app.trim_end_matches(".app");
                 let candidate = PathBuf::from(&local_app_data).join("Programs").join(stem);
-                if candidate.exists() {
+                if fs::read_dir(&candidate).is_ok_and(|entries| entries.flatten().any(|entry| {
+                    entry.file_name().to_string_lossy().eq_ignore_ascii_case(&format!("{stem}.exe"))
+                        && is_executable(&entry.path())
+                })) {
                     return Some(candidate);
                 }
             }
@@ -325,53 +389,42 @@ fn detect_desktop_app(
     None
 }
 
-fn detect_config_marker_dir(agent_id: &str, home_dir: &Path) -> bool {
-    let rel_paths: &[&str] = match agent_id {
-        "claude-code" => &[".claude"],
-        "codex" => &[".codex"],
-        "gemini-cli" => &[".gemini"],
-        "opencode" => &[".config/opencode"],
-        "cline" => &[".cline"],
-        "kilo-code" => &[".local/share/kilo"],
-        "cursor" => &[".cursor"],
-        "windsurf" => &[".codeium/windsurf", ".windsurf"],
-        "factory-droid" => &[".factory"],
-        "aider" => &[".aider.conf.yml"],
-        "continue" => &[".continue"],
-        "goose" => &[".config/goose"],
-        "qwen-code" => &[".qwen"],
-        "mistral-vibe" => &[".vibe"],
-        "zed" => &[".config/zed"],
-        "hermes" => &[".hermes"],
-        "openclaw" => &[".openclaw"],
-        "cowork" => &["Library/Application Support/Claude-3p", ".config/Claude-3p"],
-        "devin" => &[".devin"],
-        "grok-build" => &[".grok"],
-        "deepseek-tui" => &[".deepseek"],
-        "codewhale" => &[".codewhale"],
-        "jcode" => &[".jcode"],
-        "pi" => &[".pi"],
-        "omp" => &[".omp"],
-        "crush" => &[".config/crush"],
-        "forge" => &[".forge"],
-        "smelt" => &[".smelt"],
-        "antigravity-ide" => &[".antigravity"],
-        "kiro-ide" => &[".kiro"],
-        "trae-ide" => &[".trae"],
-        "qoder" => &[".qoder"],
-        "codebuddy" => &[".codebuddy"],
-        "auggie" => &[".augment"],
-        "amazon-q" => &[".aws/amazonq"],
-        _ => &[],
+fn detect_editor_extension(id: &str, home_dir: &Path) -> Option<PathBuf> {
+    let ids: &[&str] = match id {
+        "github-copilot" => &["github.copilot", "github.copilot-chat"],
+        "cline" => &["saoudrizwan.claude-dev"],
+        "continue" => &["continue.continue"],
+        "kilo-code" => &["kilocode.kilo-code"],
+        "roo-code" => &["rooveterinaryinc.roo-cline"],
+        "amazon-q" => &["amazonwebservices.amazon-q-vscode"],
+        _ => return None,
     };
-
-    rel_paths.iter().any(|rel| {
-        let mut p = home_dir.to_path_buf();
-        for part in rel.split('/') {
-            p.push(part);
+    for editor in [".vscode", ".vscode-insiders", ".cursor", ".windsurf"] {
+        let Ok(entries) = fs::read_dir(home_dir.join(editor).join("extensions")) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if ids.iter().any(|id| name == *id || name.strip_prefix(id).is_some_and(|suffix| suffix.starts_with('-')))
+                && entry.path().join("package.json").is_file() {
+                return Some(entry.path());
+            }
         }
-        p.exists()
-    })
+    }
+    None
+}
+
+/// Read Pi's single registered router model without reading or returning credentials.
+pub fn detect_pi_router_model(path: &Path, gateway_base_url: &str) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > MAX_INSPECT_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let provider = value.pointer("/providers/ultimate-router")?;
+    if !url_matches_gateway(provider["baseUrl"].as_str()?, &gateway_match_variants(gateway_base_url)) {
+        return None;
+    }
+    let models = provider["models"].as_array()?;
+    if models.len() != 1 { return None; }
+    Some(models[0]["id"].as_str()?.to_string())
 }
 
 fn inspect_config_file(path: &Path, gateway_base_url: &str) -> (bool, Option<String>) {

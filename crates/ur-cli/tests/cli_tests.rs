@@ -35,6 +35,17 @@ impl TempHome {
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn configure_loopback_port(&self) -> u16 {
+        let port = pick_ephemeral_port();
+        let store = ur_storage::Storage::open(&self.path.join("ultimate-router.db"))
+            .expect("open isolated test database");
+        let mut config = store.load_config().expect("load test config");
+        config.server.host = "127.0.0.1".into();
+        config.server.port = port;
+        store.save_config(&config, None).expect("save test config");
+        port
+    }
 }
 
 impl Drop for TempHome {
@@ -81,7 +92,9 @@ fn assert_ok(out: &Output) -> String {
 
 fn pick_ephemeral_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
+    let port = listener.local_addr().expect("local addr").port();
+    assert_ne!(port, ur_core::DEFAULT_PORT);
+    port
 }
 
 // ── 1. Clap Argument Parsing Across All Subcommands ────────────────────────────
@@ -897,6 +910,7 @@ fn cli_import_ccr_interpolates_env_and_persists_to_sqlite() {
 #[test]
 fn cli_statusline_plain_renders_claude_code_stdin_json() {
     let home = TempHome::new("statusline");
+    home.configure_loopback_port();
     let claude_payload = r#"{
         "session_id": "sess_99",
         "model": { "id": "claude-opus-4-6", "display_name": "Opus 4.6" },
@@ -954,6 +968,7 @@ fn cli_statusline_plain_renders_claude_code_stdin_json() {
 #[test]
 fn cli_mcp_stdio_initialize_tools_list_and_tools_call() {
     let home = TempHome::new("mcp-stdio");
+    home.configure_loopback_port();
 
     let rpc_requests = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}"#,
@@ -1174,10 +1189,25 @@ fn cli_discover_oauth_models_logs_and_usage() {
 
 // ── 9. Live Background Daemon Lifecycle (`start`, `status --json`, `stop`) ────
 
+struct StopDaemonOnDrop<'a>(&'a TempHome);
+
+impl Drop for StopDaemonOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.0.path().join("service.json").is_file() {
+            let _ = Command::new(ur_bin())
+                .arg("stop")
+                .env("ULTIMATE_ROUTER_HOME", self.0.path())
+                .output();
+        }
+    }
+}
+
 #[test]
 fn cli_daemon_start_status_and_stop_lifecycle() {
     let home = TempHome::new("daemon-lifecycle");
-    let port = pick_ephemeral_port();
+    // `status` probes the persisted endpoint after `stop` removes the lease.
+    let port = home.configure_loopback_port();
+    let _cleanup = StopDaemonOnDrop(&home);
     let port_str = port.to_string();
 
     // Start background daemon on an ephemeral port
@@ -1221,4 +1251,5 @@ fn cli_daemon_start_status_and_stop_lifecycle() {
     let stopped_out = assert_ok(&run_ur(&home, &["status", "--json"]));
     let stopped_json: Value = serde_json::from_str(&stopped_out).expect("valid stopped json");
     assert_eq!(stopped_json["running"], false);
+    assert_eq!(stopped_json["port"], port);
 }

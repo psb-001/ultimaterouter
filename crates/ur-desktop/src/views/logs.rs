@@ -230,13 +230,10 @@ fn build_logs_table_pane(
         .px(10.0)
         .pb(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(col_header("TIME", t).w(58.0))
-        .child(col_header("STATUS", t).w(58.0))
-        .child(col_header("PROVIDER / MODEL", t).grow(1.0).min_w(0.0))
-        .child(col_header("SCENARIO", t).w(76.0))
-        .child(col_header("TOKENS", t).w(60.0).align(Align::End))
-        .child(col_header("COST", t).w(60.0).align(Align::End))
-        .child(col_header("LATENCY", t).w(62.0).align(Align::End));
+        .child(col_header("Time", t).w(58.0))
+        .child(col_header("Status", t).w(48.0))
+        .child(col_header("Model", t).grow(1.0).min_w(0.0).truncate())
+        .child(col_header("Latency", t).w(64.0).align(Align::End));
 
     let list_body = if filtered.is_empty() {
         col()
@@ -302,8 +299,6 @@ fn log_table_row(k: &Kit, t: &KumoTokens, entry: &RequestLogEntry, selected: boo
     } else {
         entry.status_code.to_string()
     };
-    let scenario_str = entry.scenario.as_deref().unwrap_or("direct");
-
     let bg = if selected {
         t.brand_tint
     } else {
@@ -347,7 +342,7 @@ fn log_table_row(k: &Kit, t: &KumoTokens, entry: &RequestLogEntry, selected: boo
         )
         .child(
             row()
-                .w(58.0)
+                .w(48.0)
                 .items_center()
                 .child(status_pill(k, t, &status_str, status_tone)),
         )
@@ -390,34 +385,10 @@ fn log_table_row(k: &Kit, t: &KumoTokens, entry: &RequestLogEntry, selected: boo
                 ),
         )
         .child(
-            row().w(76.0).items_center().child(
-                Badge::new(scenario_str)
-                    .variant(BadgeVariant::Subtle)
-                    .truncate()
-                    .build(k),
-            ),
-        )
-        .child(
-            text(format_tokens_compact(entry.usage.total_tokens))
-                .font(tabular(ty::MONO_SM))
-                .color(t.text_default)
-                .w(60.0)
-                .align(Align::End)
-                .single_line(),
-        )
-        .child(
-            text(format_cost_usd(entry.cost_usd))
-                .font(tabular(ty::MONO_SM))
-                .color(t.text_default)
-                .w(60.0)
-                .align(Align::End)
-                .single_line(),
-        )
-        .child(
             text(format!("{} ms", entry.latency_ms))
                 .font(tabular(ty::MONO_SM))
                 .color(t.text_subtle)
-                .w(62.0)
+                .w(64.0)
                 .align(Align::End)
                 .single_line(),
         )

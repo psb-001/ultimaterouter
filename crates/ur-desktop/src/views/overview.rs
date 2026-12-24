@@ -16,12 +16,16 @@ use std::time::Duration;
 use rune::{Cursor, El, ScrollSpec, Tx, WakeKey, col, el, icon, row, text};
 use rune_kit::{BarChart, Kit, LineChart, ScrollBar, Switch};
 use ur_core::{CircuitState, ProviderHealthSnapshot, RequestLogEntry};
+use ur_providers::configured_model_providers;
 
 use crate::components::{
-    ButtonSize, StatusTone, empty_state, kpi_card, kumo_ghost_button, kumo_secondary_button,
-    layer_card, provider_icon_el, section_header, status_pill,
+    ButtonSize, StatusTone, empty_state, kpi_card, kumo_ghost_button, kumo_primary_button,
+    kumo_secondary_button, layer_card, provider_icon_el, section_header, status_pill,
 };
-use crate::state::{AppState, BackendCommand, NavPage, format_cost_usd, format_tokens_compact};
+use crate::state::{
+    AppState, BackendCommand, NavPage, ProviderFilterCategory, format_cost_usd,
+    format_tokens_compact,
+};
 use crate::theme::{KumoTokens, motion, tabular, ty};
 
 /// Keyed wake token used to clear `"Copied"` confirmation feedback after 2 seconds.
@@ -29,17 +33,67 @@ const COPY_RESET_WAKE: WakeKey = WakeKey::new(0x0055_5201);
 
 /// Render the Overview Dashboard view.
 pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, _layer: &mut Vec<El>) -> El {
-    let content = col()
+    let mut content = col()
         .key("overview-content")
         .w_full()
         .gap(20.0)
         .px(24.0)
         .py(22.0)
-        .child(build_header(s, k, t))
-        .child(build_kpi_row(s, k, t))
-        .child(build_charts_row(s, k, t))
-        .child(build_operations_row(s, k, t))
-        .child(build_recent_requests_card(s, k, t));
+        .child(build_header(s, k, t));
+
+    if s.logs.is_empty() && s.usage.total_requests == 0 {
+        let connected = !configured_model_providers(&s.config.providers, |_| None).is_empty();
+        let (hint, action) = if connected {
+            (
+                "Choose an agent and the model it should use.",
+                "Set up an agent",
+            )
+        } else {
+            (
+                "Connect a provider to use its models in your coding agent.",
+                "Add provider",
+            )
+        };
+        content = content.child(layer_card(
+            t,
+            None,
+            col()
+                .key("overview-get-started")
+                .w_full()
+                .gap(12.0)
+                .padding(10.0)
+                .child(
+                    text("Connect a coding agent")
+                        .font(ty::H3)
+                        .color(t.text_strong),
+                )
+                .child(text(hint).font(ty::SECONDARY).color(t.text_subtle).wrap())
+                .child(row().child(kumo_primary_button(
+                    k,
+                    t,
+                    "overview-start-setup",
+                    action,
+                    ButtonSize::Base,
+                    move |st: &mut AppState| {
+                        st.page = if connected {
+                            NavPage::Agents
+                        } else {
+                            NavPage::Providers
+                        };
+                        if !connected {
+                            st.provider_category = ProviderFilterCategory::All;
+                            st.provider_search.clear();
+                        }
+                    },
+                ))),
+        ));
+    } else {
+        content = content
+            .child(build_kpi_row(s, k, t))
+            .child(build_charts_row(s, k, t))
+            .child(build_operations_row(s, k, t))
+            .child(build_recent_requests_card(s, k, t));
+    }
 
     col()
         .key("view-overview")
@@ -172,13 +226,7 @@ fn build_header(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
         .child(gateway_toggle)
         .child(refresh_btn);
 
-    section_header(
-        k,
-        t,
-        NavPage::Overview.title(),
-        NavPage::Overview.subtitle(),
-        Some(trailing),
-    )
+    section_header(k, t, NavPage::Overview.title(), "", Some(trailing))
 }
 
 // ── 2. 4-Column KPI Row ────────────────────────────────────────────────────────
@@ -330,37 +378,12 @@ fn build_charts_row(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
 }
 
 fn build_throughput_chart_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
-    let legend = row()
-        .items_center()
-        .gap(12.0)
-        .child(legend_chip(t, "Requests", t.chart[0]))
-        .child(legend_chip(t, "Latency (ms)", t.chart[4]));
-
-    let header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .min_w(0.0)
-                .shrink()
-                .child(
-                    text("24h Throughput & Latency")
-                        .font(ty::SECONDARY_SEMIBOLD)
-                        .color(t.text_strong)
-                        .single_line(),
-                )
-                .child(
-                    text("Hourly buckets")
-                        .font(ty::CAPTION)
-                        .color(t.text_subtle)
-                        .single_line(),
-                ),
-        )
-        .child(legend);
+    let header = col().w_full().gap(6.0).child(
+        text("24h Throughput & Latency")
+            .font(ty::SECONDARY_SEMIBOLD)
+            .color(t.text_strong)
+            .truncate(),
+    );
 
     let body = if s.timeseries.is_empty() {
         empty_state(
@@ -402,7 +425,7 @@ fn build_throughput_chart_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
             .w_full()
             .pt(10.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-            .gap(18.0)
+            .gap(10.0)
             .items_center()
             .child(mini_stat(
                 t,
@@ -1272,34 +1295,22 @@ fn build_recent_log_row(k: &Kit, t: &KumoTokens, entry: &RequestLogEntry) -> El 
 
 // ── Shared Formatting Helpers ──────────────────────────────────────────────────
 
-fn legend_chip(t: &KumoTokens, label: &str, color: rune::Color) -> El {
-    row()
-        .items_center()
-        .gap(5.0)
-        .child(el().size(8.0, 2.5).radius(999.0).fill(color))
-        .child(
-            text(label)
-                .font(ty::CAPTION)
-                .color(t.text_subtle)
-                .single_line(),
-        )
-}
-
 fn mini_stat(t: &KumoTokens, label: &str, value: String) -> El {
-    row()
-        .items_center()
-        .gap(6.0)
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
         .child(
             text(label)
                 .font(ty::CAPTION)
                 .color(t.text_subtle)
-                .single_line(),
+                .truncate(),
         )
         .child(
             text(value)
                 .font(tabular(ty::CAPTION_MEDIUM))
                 .color(t.text_strong)
-                .single_line(),
+                .truncate(),
         )
 }
 
@@ -1425,6 +1436,10 @@ mod tests {
         assert!(rt.duplicate_keys().is_empty());
         assert!(rt.find("view-overview").is_some());
         assert!(rt.find("overview-gateway-switch").is_some());
+        assert!(rt.find("overview-get-started").is_some());
+        assert!(rt.find("overview-charts-row").is_none());
+        rt.click("overview-start-setup");
+        assert_eq!(rt.state.page, NavPage::Providers);
     }
 
     #[test]

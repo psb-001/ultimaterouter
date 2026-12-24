@@ -26,6 +26,8 @@ rune-kit = { workspace = true }
 rune-theme-opencode = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
+axum = { workspace = true }
+url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -34,3 +36,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 parking_lot = { workspace = true }
 dirs = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo = { version = "0.39.3", default-features = false, features = ["system"] }

@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use rune::{LiveText, TextEdit};
 use tokio::sync::mpsc::UnboundedSender;
 use ur_agents::{
-    AgentConfigSnippet, AgentSpec, DetectedAgent, all_agents, builtin_presets,
+    AgentConfigSnippet, AgentSpec, DetectedAgent, PatchResult, all_agents, builtin_presets,
     generate_agent_snippet,
 };
 use ur_core::{
@@ -270,6 +270,7 @@ pub enum BackendCommand {
     UpsertAccount(ProviderAccountConfig),
     DeleteAccount(String),
     TestAccount(String),
+    RefreshProviderModels(String),
     DiscoverLocalProviders,
     SaveScenarios(ScenarioRoutingConfig),
     UpsertRule(RoutingRule),
@@ -295,7 +296,18 @@ pub enum BackendCommand {
     SaveRawConfigJson(String),
     ImportCcrConfig(Option<String>),
     ResetCircuit(String),
-    StartOAuth(String),
+    StartOAuth {
+        provider_id: String,
+        attempt: uuid::Uuid,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    },
+    CompleteOAuth {
+        provider_id: String,
+        account_id: Option<String>,
+        attempt: uuid::Uuid,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+        token: Box<ur_providers::OAuthTokenResponse>,
+    },
 }
 
 // ── 3. Provider & Log Filter Enums ─────────────────────────────────────────────
@@ -424,12 +436,16 @@ impl LogStatusFilter {
 #[derive(Debug, Clone)]
 pub struct AddProviderModalState {
     pub open: bool,
+    pub advanced: bool,
+    pub saving: bool,
     pub provider_id: String,
     pub label_edit: TextEdit,
     pub api_key_edit: TextEdit,
     pub base_url_edit: TextEdit,
     pub models_edit: TextEdit,
     pub oauth_url: Option<String>,
+    pub oauth_code: Option<String>,
+    oauth_attempt: Option<(uuid::Uuid, tokio::sync::watch::Sender<bool>)>,
     pub error: Option<String>,
 }
 
@@ -437,12 +453,16 @@ impl Default for AddProviderModalState {
     fn default() -> Self {
         Self {
             open: false,
+            advanced: false,
+            saving: false,
             provider_id: String::new(),
             label_edit: TextEdit::new(""),
             api_key_edit: TextEdit::new(""),
             base_url_edit: TextEdit::new(""),
             models_edit: TextEdit::new(""),
             oauth_url: None,
+            oauth_code: None,
+            oauth_attempt: None,
             error: None,
         }
     }
@@ -451,26 +471,24 @@ impl Default for AddProviderModalState {
 impl AddProviderModalState {
     /// Open the modal pre-populated from a built-in catalog [`ProviderSpec`].
     pub fn open_for_spec(&mut self, spec: &ProviderSpec) {
+        self.clear_oauth();
         self.open = true;
+        self.advanced = false;
+        self.saving = false;
         self.provider_id = spec.id.clone();
         self.label_edit.replace_text(spec.name.clone());
         self.api_key_edit.clear();
         self.base_url_edit.replace_text(spec.base_url.clone());
-        let preview_models = spec
-            .default_models
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.models_edit.replace_text(preview_models);
-        self.oauth_url = None;
+        self.models_edit.clear();
         self.error = None;
     }
 
     /// Open the modal pre-populated from an existing [`ProviderAccountConfig`] for editing.
     pub fn open_for_account(&mut self, account: &ProviderAccountConfig) {
+        self.clear_oauth();
         self.open = true;
+        self.advanced = false;
+        self.saving = false;
         self.provider_id = account.provider_id.clone();
         self.label_edit.replace_text(account.label.clone());
         self.api_key_edit
@@ -478,15 +496,48 @@ impl AddProviderModalState {
         self.base_url_edit
             .replace_text(account.base_url_override.clone().unwrap_or_default());
         self.models_edit.replace_text(account.models.join(", "));
-        self.oauth_url = None;
         self.error = None;
     }
 
     /// Close the modal and clear transient error/OAuth state.
     pub fn close(&mut self) {
         self.open = false;
-        self.oauth_url = None;
+        self.saving = false;
+        self.clear_oauth();
         self.error = None;
+    }
+
+    pub fn oauth_pending(&self) -> bool {
+        self.oauth_attempt.is_some()
+    }
+
+    pub fn matches_oauth(&self, attempt: uuid::Uuid) -> bool {
+        self.oauth_attempt
+            .as_ref()
+            .is_some_and(|(id, _)| *id == attempt)
+    }
+
+    pub fn clear_oauth(&mut self) {
+        if let Some((_, sender)) = self.oauth_attempt.take() {
+            sender.send_replace(true);
+        }
+        self.oauth_url = None;
+        self.oauth_code = None;
+    }
+
+    pub fn oauth_command(&mut self) -> Option<BackendCommand> {
+        if self.oauth_pending() || self.saving {
+            return None;
+        }
+        let attempt = uuid::Uuid::new_v4();
+        let (sender, cancelled) = tokio::sync::watch::channel(false);
+        self.oauth_attempt = Some((attempt, sender));
+        self.error = None;
+        Some(BackendCommand::StartOAuth {
+            provider_id: self.provider_id.clone(),
+            attempt,
+            cancelled,
+        })
     }
 
     /// Validate modal fields and construct a [`ProviderAccountConfig`] ready for `UpsertAccount`.
@@ -516,6 +567,9 @@ impl AddProviderModalState {
                 .get(provider_id)
                 .is_none_or(|spec| spec.base_url.trim() != url.as_str())
         });
+        if provider_id == "custom-openai" && base_url_override.is_none() {
+            return Err("Enter the base URL for this provider.".into());
+        }
 
         let models: Vec<String> = self
             .models_edit
@@ -1049,6 +1103,7 @@ pub struct AgentRowView {
     pub installed: bool,
     pub binary_path: Option<String>,
     pub configured_for_ur: bool,
+    pub detected_model: Option<String>,
     pub snippet: AgentConfigSnippet,
 }
 
@@ -1062,6 +1117,7 @@ impl AgentRowView {
             installed: false,
             binary_path: None,
             configured_for_ur: false,
+            detected_model: None,
             snippet,
         }
     }
@@ -1085,8 +1141,38 @@ impl AgentRowView {
             installed: detected.installed,
             binary_path,
             configured_for_ur: detected.pointed_at_router,
+            detected_model: if spec.id == "pi" {
+                detected.config_path.as_deref().and_then(|path| ur_agents::detect_pi_router_model(path, base_url))
+            } else { None },
             snippet,
         }
+    }
+}
+
+pub struct AgentSetupFeedback {
+    pub agent_id: String,
+    pub message: String,
+    pub tone: StatusTone,
+    pub preview: Option<PatchResult>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AgentModelSelection {
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+impl AgentModelSelection {
+    pub fn from_target(target: &str) -> Option<Self> {
+        let (provider, model) = target.split_once('/')?;
+        if provider.trim().is_empty() || model.trim().is_empty() {
+            return None;
+        }
+        Some(Self { provider_id: Some(provider.into()), model_id: Some(model.into()) })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.provider_id.is_none() && self.model_id.is_none()
     }
 }
 
@@ -1153,7 +1239,15 @@ pub struct AppState {
     pub agents: Vec<AgentRowView>,
     pub agent_filter: TextEdit,
     pub selected_agent_id: Option<String>,
-    pub last_agent_patch_msg: Option<String>,
+    pub agent_model_selection: AgentModelSelection,
+    pub agent_drafts: HashMap<String, AgentModelSelection>,
+    pub saved_agent_targets: HashMap<String, String>,
+    pub last_saved_agent_model: AgentModelSelection,
+    pub agent_provider_picker: rune_kit::ComboboxState,
+    pub agent_model_picker: rune_kit::ComboboxState,
+    pub agent_details_open: bool,
+    pub agent_setup_pending: bool,
+    pub agent_setup_feedback: Option<AgentSetupFeedback>,
     pub archive_query: TextEdit,
     pub archive_hits: Vec<ContextArchiveHit>,
     pub live_rps: LiveText,
@@ -1165,6 +1259,7 @@ pub struct AppState {
     pub selected_provider_id: Option<String>,
     pub add_provider_modal: AddProviderModalState,
     pub last_test_result: Option<AccountTestBanner>,
+    pub discovered_models: HashMap<String, Vec<String>>,
 
     // ── Routing View State ──────────────────────────────────────────────────
     pub scenario_default_edit: TextEdit,
@@ -1229,7 +1324,6 @@ impl AppState {
         let port = config.server.port;
         let base_url = format!("http://{host}:{port}");
         let agents = build_default_agent_rows(&base_url, DEFAULT_SNIPPET_API_KEY);
-        let first_agent_id = agents.first().map(|a| a.spec.id.to_string());
         let config_json =
             serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_string());
 
@@ -1263,8 +1357,16 @@ impl AppState {
             api_keys: Vec::new(),
             agents,
             agent_filter: TextEdit::new(""),
-            selected_agent_id: first_agent_id,
-            last_agent_patch_msg: None,
+            selected_agent_id: None,
+            agent_model_selection: AgentModelSelection::default(),
+            agent_drafts: HashMap::new(),
+            saved_agent_targets: HashMap::new(),
+            last_saved_agent_model: AgentModelSelection::default(),
+            agent_provider_picker: Default::default(),
+            agent_model_picker: Default::default(),
+            agent_details_open: false,
+            agent_setup_pending: false,
+            agent_setup_feedback: None,
             archive_query: TextEdit::new(""),
             archive_hits: Vec::new(),
             live_rps: LiveText::new("0.0 req/s"),
@@ -1275,6 +1377,7 @@ impl AppState {
             selected_provider_id: Some("anthropic".to_string()),
             add_provider_modal: AddProviderModalState::default(),
             last_test_result: None,
+            discovered_models: HashMap::new(),
 
             scenario_default_edit: TextEdit::new(""),
             scenario_background_edit: TextEdit::new(""),
@@ -1715,7 +1818,91 @@ impl AppState {
             .count()
     }
 
-    /// Filter all 42 coding agents by `self.agent_filter`, surfacing configured & installed tools first.
+    pub fn select_agent(&mut self, id: &str) {
+        if self.selected_agent_id.as_deref() != Some(id) {
+            if let Some(previous) = self.selected_agent_id.replace(id.to_string()) {
+                self.agent_drafts
+                    .insert(previous, self.agent_model_selection.clone());
+            }
+            self.agent_model_selection = self
+                .agent_drafts
+                .get(id)
+                .cloned()
+                .or_else(|| self.saved_agent_target(id).and_then(AgentModelSelection::from_target))
+                .unwrap_or_else(|| self.last_saved_agent_model.clone());
+            self.agent_provider_picker = Default::default();
+            self.agent_model_picker = Default::default();
+            self.agent_details_open = false;
+            self.agent_setup_feedback = None;
+        }
+    }
+
+    pub fn saved_agent_target(&self, id: &str) -> Option<&str> {
+        let row = self.agents.iter().find(|row| row.spec.id == id && row.configured_for_ur)?;
+        row.detected_model.as_deref().or_else(|| self.saved_agent_targets.get(id).map(String::as_str))
+    }
+
+    /// Restore the saved setup after the first gateway snapshot (or a rescan) arrives.
+    /// A fresh desktop process starts with empty pickers; without this it keeps showing
+    /// placeholders even though the agent is already configured for Ultimate Router.
+    pub fn hydrate_agent_selection(&mut self, last_saved_target: Option<&str>) {
+        if self.last_saved_agent_model.is_empty()
+            && let Some(selection) = last_saved_target.and_then(AgentModelSelection::from_target)
+        {
+            self.last_saved_agent_model = selection;
+        }
+        if self.selected_agent_id.is_none() {
+            if let Some(id) = self.filtered_agents().first().map(|row| row.spec.id.to_string()) {
+                self.select_agent(&id);
+            }
+        } else if let Some(id) = self.selected_agent_id.clone()
+            && !self.agent_drafts.contains_key(&id)
+            && self.agent_model_selection.is_empty()
+            && let Some(selection) = self
+                .saved_agent_target(&id)
+                .and_then(AgentModelSelection::from_target)
+        {
+            self.agent_model_selection = selection;
+        }
+        if self.last_saved_agent_model.is_empty() {
+            let target = self
+                .selected_agent_id
+                .as_deref()
+                .and_then(|id| self.saved_agent_target(id))
+                .map(str::to_string);
+            if let Some(selection) = target.as_deref().and_then(AgentModelSelection::from_target) {
+                self.last_saved_agent_model = selection;
+            }
+        }
+    }
+
+    pub fn remember_saved_agent_model(&mut self, target: &str) {
+        if let Some((provider, model)) = target.split_once('/') {
+            self.last_saved_agent_model = AgentModelSelection {
+                provider_id: Some(provider.to_string()),
+                model_id: Some(model.to_string()),
+            };
+        }
+    }
+
+    pub fn setup_agent_model(&mut self, id: &'static str, model: &str, dry_run: bool) {
+        if self.agent_setup_pending {
+            return;
+        }
+        let cmd = BackendCommand::SetupAgent {
+            agent_id: id.to_string(),
+            dry_run,
+            model: Some(model.to_string()),
+        };
+        if self.cmd_tx.as_ref().is_some_and(|tx| tx.send(cmd).is_ok()) {
+            self.agent_setup_pending = true;
+            self.agent_setup_feedback = None;
+        } else {
+            self.push_toast("Agent setup is unavailable", None, StatusTone::Danger);
+        }
+    }
+
+    /// Filter coding agents by `self.agent_filter`, surfacing configured and installed tools first.
     pub fn filtered_agents(&self) -> Vec<&AgentRowView> {
         let q = self.agent_filter.text.trim().to_ascii_lowercase();
         let mut rows: Vec<&AgentRowView> = self
@@ -1972,7 +2159,7 @@ pub fn format_cost_usd(usd: f64) -> String {
     }
 }
 
-fn format_u64_commas(n: u64) -> String {
+pub(crate) fn format_u64_commas(n: u64) -> String {
     let raw = n.to_string();
     let mut out = String::with_capacity(raw.len() + raw.len() / 3);
     for (idx, ch) in raw.chars().rev().enumerate() {
@@ -3677,6 +3864,72 @@ mod tests {
     }
 
     #[test]
+    fn hydrate_agent_selection_restores_saved_target_from_fresh_snapshot() {
+        let mut state = AppState::new();
+        let spec = ur_agents::find_agent("pi").expect("pi spec");
+        let mut row = AgentRowView::from_spec(spec, &state.gateway_base_url(), "ur-local-key");
+        row.installed = true;
+        row.configured_for_ur = true;
+        state.agents = vec![row];
+        state
+            .saved_agent_targets
+            .insert("pi".into(), "workbuddy/kimi-k3.2-flash".into());
+
+        state.hydrate_agent_selection(Some("workbuddy/kimi-k3.2-flash"));
+
+        assert_eq!(state.selected_agent_id.as_deref(), Some("pi"));
+        assert_eq!(
+            state.agent_model_selection.provider_id.as_deref(),
+            Some("workbuddy")
+        );
+        assert_eq!(
+            state.agent_model_selection.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+        assert_eq!(
+            state.last_saved_agent_model.provider_id.as_deref(),
+            Some("workbuddy")
+        );
+        assert_eq!(
+            state.last_saved_agent_model.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+    }
+
+    #[test]
+    fn hydrate_agent_selection_uses_per_agent_target_when_last_target_is_missing() {
+        let mut state = AppState::new();
+        let spec = ur_agents::find_agent("opencode").expect("opencode spec");
+        let mut row = AgentRowView::from_spec(spec, &state.gateway_base_url(), "ur-local-key");
+        row.installed = true;
+        row.configured_for_ur = true;
+        state.agents = vec![row];
+        state
+            .saved_agent_targets
+            .insert("opencode".into(), "workbuddy/kimi-k3.2-flash".into());
+
+        state.hydrate_agent_selection(None);
+
+        assert_eq!(state.selected_agent_id.as_deref(), Some("opencode"));
+        assert_eq!(
+            state.agent_model_selection.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+        assert_eq!(
+            state.last_saved_agent_model.provider_id.as_deref(),
+            Some("workbuddy")
+        );
+    }
+
+    #[test]
+    fn agent_model_selection_rejects_incomplete_targets() {
+        assert!(AgentModelSelection::from_target("workbuddy/kimi-k3.2-flash").is_some());
+        assert!(AgentModelSelection::from_target(" /model").is_none());
+        assert!(AgentModelSelection::from_target("provider/ ").is_none());
+        assert!(AgentModelSelection::from_target("no-slash").is_none());
+    }
+
+    #[test]
     fn run_local_simulation_executes_real_routing_engine_across_scenarios_rules_and_combos() {
         let mut state = AppState::demo_seeded();
 
@@ -3774,7 +4027,7 @@ mod tests {
         let acct = state.add_provider_modal.to_account_config(None).unwrap();
         assert_eq!(acct.provider_id, "anthropic");
         assert_eq!(acct.api_key.as_deref(), Some("sk-ant-test-123"));
-        assert!(!acct.models.is_empty());
+        assert!(acct.models.is_empty());
         state.send_cmd(BackendCommand::UpsertAccount(acct));
 
         // Combo modal

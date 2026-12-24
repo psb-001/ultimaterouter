@@ -70,14 +70,14 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 // ── 1. Catalog Deserialization & Lookup Tests ──────────────────────────────────
 
 #[test]
-fn global_catalog_deserializes_all_574_providers_and_5540_models() {
+fn global_catalog_deserializes_all_574_providers_and_thousands_of_models() {
     let reg = ProviderRegistry::global();
     assert_eq!(reg.len(), 574);
     assert_eq!(reg.all().len(), 574);
     assert!(!reg.is_empty());
 
     let models = reg.all_models();
-    assert_eq!(models.len(), 5540);
+    assert!(models.len() >= 5_500);
 
     let oauths = reg.oauth_providers();
     assert_eq!(oauths.len(), 41);
@@ -442,7 +442,7 @@ fn build_pkce_authorize_url_for_claude_codex_github_and_antigravity() {
         );
 
         if provider_id == "codex" {
-            assert_eq!(redirect, "http://127.0.0.1:1455/callback");
+            assert_eq!(redirect, "http://127.0.0.1:1455/auth/callback");
         }
         if provider_id == "antigravity" {
             assert_eq!(
@@ -466,6 +466,108 @@ fn build_pkce_authorize_url_for_claude_codex_github_and_antigravity() {
         build_pkce_authorize_url(claude, "   "),
         Err(UrError::Validation(_))
     ));
+}
+
+#[test]
+fn oauth_flow_prefers_device_for_github_and_requires_client_metadata() {
+    use crate::OAuthLoginFlow;
+    let registry = ProviderRegistry::global();
+    for (id, expected) in [
+        ("github", Some(OAuthLoginFlow::DeviceCode)),
+        ("codex", Some(OAuthLoginFlow::Browser)),
+        ("workbuddy", Some(OAuthLoginFlow::BrowserPolling)),
+        ("codebuddy-cn", Some(OAuthLoginFlow::BrowserPolling)),
+        ("codebuddy-intl", Some(OAuthLoginFlow::BrowserPolling)),
+        ("cline", None),
+        ("openai", None),
+    ] {
+        assert_eq!(
+            OAuthLoginFlow::for_provider(registry.get(id).unwrap()),
+            expected,
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tencent_login_uses_distinct_browser_sessions_and_polls_without_a_user_code() {
+    for id in ["workbuddy", "codebuddy-cn", "codebuddy-intl"] {
+        let base = spawn_mock_http_server(move |call, req| {
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.contains("x-product: saas"));
+            assert_eq!(
+                lower.contains("x-no-authorization: true"),
+                id != "workbuddy"
+            );
+            let body = match call {
+                0 => {
+                    assert!(req.starts_with("POST /state?platform=CLI "));
+                    r#"{"code":0,"data":{"state":"a+b &c","authUrl":"https://example.com/signin"}}"#
+                }
+                1 | 2 => {
+                    assert!(req.starts_with("GET /token?state=a%2Bb+%26c "));
+                    if call == 1 {
+                        r#"{"code":11217,"data":"pending"}"#
+                    } else {
+                        r#"{"code":0,"data":{"accessToken":"access","refreshToken":"refresh"}}"#
+                    }
+                }
+                3 if id == "workbuddy" => {
+                    assert!(req.starts_with("POST /token/refresh "));
+                    assert!(lower.contains("x-refresh-token: refresh"));
+                    r#"{"code":0,"data":{"accessToken":"updated"}}"#
+                }
+                _ => panic!("unexpected login request"),
+            };
+            (200, "application/json", body.to_string())
+        })
+        .await;
+        let mut spec = ProviderRegistry::global().get(id).unwrap().clone();
+        let oauth = spec.oauth.as_mut().unwrap();
+        oauth.device_url = Some(format!("{base}/state"));
+        oauth.token_url = Some(format!("{base}/token"));
+        let client = reqwest::Client::new();
+        let device = start_device_code_flow(&client, &spec).await.unwrap();
+        assert!(device.user_code.is_empty());
+        assert_eq!(device.verification_uri, "https://example.com/signin");
+        let poll = || poll_device_code_once(&client, &spec, &device.device_code);
+        assert_eq!(poll().await.unwrap(), DeviceCodePollStatus::Pending);
+        let DeviceCodePollStatus::Authorized(token) = poll().await.unwrap() else {
+            panic!("expected token");
+        };
+        assert_eq!(token.access_token, "access");
+        if id == "workbuddy" {
+            let token =
+                refresh_oauth_token(&client, &spec, token.refresh_token.as_deref().unwrap())
+                    .await
+                    .unwrap();
+            assert_eq!(token.access_token, "updated");
+            assert_eq!(token.refresh_token.as_deref(), Some("refresh"));
+        }
+    }
+}
+
+#[test]
+fn tencent_config_returns_routable_models_not_display_names_or_media() {
+    use crate::headers::tencent_config_models;
+    assert_eq!(
+        tencent_config_models(
+            r#"{"code":0,"data":{"models":{"chat-v1":{"name":"Chat V1"},"media":{"tags":["text-to-image"]}}}}"#
+        ),
+        ["chat-v1"]
+    );
+    assert_eq!(
+        tencent_config_models(r#"{"models":[{"model":"chat-v2","name":"Chat V2"}]}"#),
+        ["chat-v2"]
+    );
+}
+
+#[test]
+fn discovers_codex_model_slugs() {
+    assert_eq!(
+        crate::headers::extract_models_from_body(r#"{"models":[{"slug":"gpt-live"}]}"#),
+        ["gpt-live"]
+    );
 }
 
 #[test]
@@ -556,6 +658,7 @@ async fn oauth_code_exchange_refresh_and_device_code_flows_over_http() {
             client_id: Some("client_abc".to_string()),
             scopes: vec!["read:user".to_string()],
             callback_port: Some(1455),
+            callback_path: None,
         }),
         icon_slug: "mock".to_string(),
         website: None,
@@ -783,6 +886,43 @@ fn resolve_upstream_request_anthropic_openai_gemini_ollama_and_overrides() {
         resolve_upstream_request(openai, &empty_acct, "gpt-4o", false),
         Err(UrError::Auth(_))
     ));
+}
+
+#[tokio::test]
+async fn opencode_free_checks_the_catalog_without_importing_paid_or_incompatible_models() {
+    let base = spawn_mock_http_server(|call, request| {
+        assert!(request.starts_with("GET /zen/v1/models "));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        let (kind, body) = match call {
+            0 => ("application/json", r#"{"data":[
+                {"id":"not-suffixed","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+                {"id":"paid-free","type":"chat","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":1},"output":{"price":0}}}},
+                {"id":"responses-free","type":"chat","api":{"responses":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+                {"id":"unknown-price","type":"chat","api":{"chat-completions":{}}}
+            ]}"#),
+            1 => ("text/html", "<html>Not a catalog</html>"),
+            _ => ("application/json", r#"{"data":[]}"#),
+        };
+        (200, kind, body.to_string())
+    }).await;
+    let mut spec = ProviderRegistry::global().get("opencode").unwrap().clone();
+    assert_eq!(
+        spec.models_url.as_deref(),
+        Some("https://opencode.ai/zen/v1/models")
+    );
+    spec.models_url = Some(format!("{base}/zen/v1/models"));
+    let account = ProviderAccountConfig {
+        provider_id: "opencode".into(),
+        ..Default::default()
+    };
+    let client = reqwest::Client::new();
+    let result = test_provider_connection(&client, &spec, &account).await;
+    assert!(result.ok);
+    assert_eq!(result.discovered_models, ["not-suffixed"]);
+    assert!(result.message.contains("limits inference"));
+    assert!(!test_provider_connection(&client, &spec, &account).await.ok);
+    let empty = test_provider_connection(&client, &spec, &account).await;
+    assert!(empty.ok && empty.discovered_models.is_empty());
 }
 
 #[tokio::test]

@@ -32,15 +32,16 @@ use ur_core::{
 };
 use ur_gateway::{GatewayState, RunningServer, start_server};
 use ur_providers::{
-    LocalCredentialDiscovery, ProviderRegistry, build_pkce_authorize_url, default_redirect_uri,
-    poll_device_code_token, start_device_code_flow, test_provider_connection,
+    LocalCredentialDiscovery, OAuthLoginFlow, ProviderRegistry, apply_token_to_account,
+    default_redirect_uri, poll_device_code_token, start_device_code_flow,
 };
-use ur_storage::{RequestLogDetail, TimeseriesPoint};
+use ur_storage::{RequestLogDetail, Storage, TimeseriesPoint};
 use uuid::Uuid;
 
 use crate::components::StatusTone;
 use crate::state::{
-    AccountTestBanner, AgentRowView, AppState, BackendCommand, SimulatedRouteView, UiKeySummary,
+    AccountTestBanner, AgentRowView, AgentSetupFeedback, AppState, BackendCommand,
+    SimulatedRouteView, UiKeySummary,
 };
 
 /// Maximum number of request log rows retained live in desktop memory.
@@ -64,6 +65,9 @@ struct GatewaySnapshot {
     log_details: HashMap<String, RequestLogDetail>,
     api_keys: Vec<UiKeySummary>,
     agents: Vec<AgentRowView>,
+    saved_agent_targets: Option<HashMap<String, String>>,
+    last_saved_agent_target: Option<String>,
+    discovered_models: HashMap<String, Vec<String>>,
     gateway_running: bool,
 }
 
@@ -72,6 +76,7 @@ struct GatewaySnapshot {
 pub fn spawn_backend_bridge(
     handle: AppHandle<AppState>,
     cmd_rx: UnboundedReceiver<BackendCommand>,
+    #[cfg(target_os = "macos")] menu_bar: Option<crate::menu_bar::MenuBar>,
 ) {
     let spawn_result = std::thread::Builder::new()
         .name("ur-desktop-gateway".to_string())
@@ -97,7 +102,12 @@ pub fn spawn_backend_bridge(
                 }
             };
 
-            runtime.block_on(run_bridge(handle, cmd_rx));
+            runtime.block_on(run_bridge(
+                handle,
+                cmd_rx,
+                #[cfg(target_os = "macos")]
+                menu_bar,
+            ));
         });
 
     if let Err(err) = spawn_result {
@@ -105,7 +115,11 @@ pub fn spawn_backend_bridge(
     }
 }
 
-async fn run_bridge(handle: AppHandle<AppState>, mut cmd_rx: UnboundedReceiver<BackendCommand>) {
+async fn run_bridge(
+    handle: AppHandle<AppState>,
+    mut cmd_rx: UnboundedReceiver<BackendCommand>,
+    #[cfg(target_os = "macos")] mut menu_bar: Option<crate::menu_bar::MenuBar>,
+) {
     // 1. Open persistent SQLite GatewayState (falling back gracefully to in-memory if locked/unavailable).
     let mut in_memory_fallback = false;
     let db_file = db_path();
@@ -294,6 +308,13 @@ async fn run_bridge(handle: AppHandle<AppState>, mut cmd_rx: UnboundedReceiver<B
                             );
                         });
                     }
+                }
+
+                // Read persisted usage for both embedded and attached gateways. The
+                // attached daemon's requests don't appear on this process's event bus.
+                #[cfg(target_os = "macos")]
+                if tick_count % 2 == 1 && let Some(menu_bar) = &mut menu_bar {
+                    menu_bar.refresh(&state.storage, running_server.is_some() || attached_external);
                 }
             }
         }
@@ -568,10 +589,9 @@ async fn handle_command(
 
         BackendCommand::UpsertAccount(account) => {
             let label = account.label.clone();
-            let provider_id = account.provider_id.clone();
-            match state.storage.upsert_provider_account(&account) {
+            let saved = save_provider_account(state, &account, *attached_external).await;
+            match saved {
                 Ok(()) => {
-                    let _ = state.reload_config();
                     let snap = collect_snapshot(
                         state,
                         running_server.is_some() || *attached_external,
@@ -581,18 +601,12 @@ async fn handle_command(
                     handle.update(move |s, _| {
                         apply_snapshot_to_state(s, snap, false);
                         s.add_provider_modal.close();
-                        s.push_toast(
-                            format!("Saved {label}"),
-                            Some(format!(
-                                "Provider '{provider_id}' is active in the routing pool."
-                            )),
-                            StatusTone::Success,
-                        );
+                        s.push_toast(format!("Saved {label}"), None, StatusTone::Success);
                     });
                 }
-                Err(err) => {
-                    let msg = err.to_string();
+                Err(msg) => {
                     handle.update(move |s, _| {
+                        s.add_provider_modal.saving = false;
                         s.add_provider_modal.error = Some(msg.clone());
                         s.push_toast(
                             "Failed to save provider account",
@@ -662,25 +676,7 @@ async fn handle_command(
                     return;
                 };
 
-                let Some(spec) = state_cl.resolve_provider_spec(&acct.provider_id, Some(&acct))
-                else {
-                    let prov_id = acct.provider_id.clone();
-                    handle_cl.update(move |s, _| {
-                        let msg = format!(
-                            "No provider specification or base URL override found for '{prov_id}'."
-                        );
-                        s.last_test_result = Some(AccountTestBanner {
-                            account_id: acct.id.clone(),
-                            ok: false,
-                            latency_ms: 0,
-                            message: msg.clone(),
-                        });
-                        s.push_toast("Provider test failed", Some(msg), StatusTone::Danger);
-                    });
-                    return;
-                };
-
-                let res = test_provider_connection(&state_cl.http_client, &spec, &acct).await;
+                let res = state_cl.refresh_provider_models(&acct).await;
                 let banner = AccountTestBanner {
                     account_id: acct.id.clone(),
                     ok: res.ok,
@@ -688,7 +684,7 @@ async fn handle_command(
                     message: res.message.clone(),
                 };
                 let toast_title = if res.ok {
-                    format!("{} verified ({} ms)", acct.label, res.latency_ms)
+                    format!("{} model check passed", acct.label)
                 } else {
                     format!("{} test failed", acct.label)
                 };
@@ -706,10 +702,48 @@ async fn handle_command(
             });
         }
 
+        BackendCommand::RefreshProviderModels(provider_id) => {
+            let state = state.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                let registry = ProviderRegistry::global();
+                let mut results = Vec::new();
+                for account in state.current_config().providers.into_iter().filter(|a| {
+                    a.enabled
+                        && registry
+                            .resolve_canonical_id(&a.provider_id)
+                            .unwrap_or(&a.provider_id)
+                            == provider_id
+                }) {
+                    results.push(state.refresh_provider_models(&account).await);
+                }
+                handle.update(move |s, _| {
+                    if results
+                        .iter()
+                        .any(|r| r.ok && !r.discovered_models.is_empty())
+                    {
+                        s.push_toast("Models refreshed", None, StatusTone::Success);
+                    } else {
+                        let message = results
+                            .into_iter()
+                            .find(|r| !r.ok)
+                            .map(|r| r.message)
+                            .unwrap_or_else(|| "This provider did not return a model list.".into());
+                        s.push_toast(
+                            "Could not refresh models",
+                            Some(message),
+                            StatusTone::Warning,
+                        );
+                    }
+                });
+            });
+        }
+
         BackendCommand::DiscoverLocalProviders => {
             let state_cl = state.clone();
             let handle_cl = handle.clone();
-            let gw_running = running_server.is_some() || *attached_external;
+            let external = *attached_external;
+            let gw_running = running_server.is_some() || external;
             tokio::spawn(async move {
                 let discovered =
                     LocalCredentialDiscovery::discover_all(&state_cl.http_client, true).await;
@@ -724,14 +758,12 @@ async fn handle_command(
                                 && acc.label.eq_ignore_ascii_case(&candidate.label))
                     });
                     if !already_present
-                        && state_cl.storage.upsert_provider_account(&candidate).is_ok()
+                        && save_provider_account(&state_cl, &candidate, external)
+                            .await
+                            .is_ok()
                     {
                         imported += 1;
                     }
-                }
-
-                if imported > 0 {
-                    let _ = state_cl.reload_config();
                 }
 
                 let snap = collect_snapshot(&state_cl, gw_running, false).await;
@@ -948,14 +980,36 @@ async fn handle_command(
             model,
         } => {
             let base_url = state.gateway_base_url();
-            let api_key = state
-                .current_config()
+            let cfg = state.current_config();
+            if let Some(target) = model.as_deref()
+                && !target.split_once('/').is_some_and(|(provider, model)| {
+                    ur_providers::configured_model_providers(&cfg.providers, |a| {
+                        state.discovered_models(a)
+                    })
+                    .iter()
+                    .any(|choice| choice.id == provider && choice.target(model).is_some())
+                })
+            {
+                handle.update(move |s, _| {
+                    s.agent_setup_pending = false;
+                    s.agent_setup_feedback = Some(AgentSetupFeedback {
+                        agent_id,
+                        message: "This model is no longer available. Choose another model.".into(),
+                        tone: StatusTone::Danger,
+                        preview: None,
+                    });
+                });
+                return;
+            }
+            let api_key = cfg
                 .server
                 .api_key
                 .filter(|k| !k.trim().is_empty())
                 .unwrap_or_else(|| "ur-local-key".to_string());
             let base_url_for_detect = base_url.clone();
             let api_key_for_detect = api_key.clone();
+            let result_id = agent_id.clone();
+            let result_model = model.clone();
 
             let res = tokio::task::spawn_blocking(move || {
                 let patch =
@@ -965,54 +1019,56 @@ async fn handle_command(
             })
             .await;
 
-            match res {
-                Ok((Ok(patch), agents)) => {
-                    let summary = if patch.dry_run {
-                        format!(
-                            "Dry-run preview for {} -> {} ({})",
-                            patch.agent_id,
-                            patch.target_path.display(),
-                            if patch.changed {
-                                "changes pending"
-                            } else {
-                                "already up to date"
-                            }
-                        )
-                    } else if let Some(bak) = &patch.backup_path {
-                        format!(
-                            "Patched {} (backup saved at {})",
-                            patch.target_path.display(),
-                            bak.display()
-                        )
-                    } else {
-                        format!("Wrote {}", patch.target_path.display())
-                    };
-                    let title = if patch.dry_run {
-                        format!("Dry-run ready: {}", patch.agent_id)
-                    } else {
-                        format!("Configured {}", patch.agent_id)
-                    };
-                    handle.update(move |s, _| {
+            let saved_in_router = if !dry_run && matches!(&res, Ok((Ok(_), _))) {
+                result_model
+                    .as_deref()
+                    .map(|model| save_agent_target(&state.storage, &result_id, model))
+            } else {
+                None
+            };
+            handle.update(move |s, _| {
+                s.agent_setup_pending = false;
+                let patch = match res {
+                    Ok((patch, agents)) => {
                         s.agents = agents;
-                        s.last_agent_patch_msg = Some(summary.clone());
-                        s.push_toast(title, Some(summary), StatusTone::Success);
-                    });
-                }
-                Ok((Err(err), agents)) => {
-                    let msg = err.to_string();
-                    handle.update(move |s, _| {
-                        s.agents = agents;
-                        s.last_agent_patch_msg = Some(msg.clone());
-                        s.push_toast("Agent setup failed", Some(msg), StatusTone::Danger);
-                    });
-                }
-                Err(join_err) => {
-                    let msg = join_err.to_string();
-                    handle.update(move |s, _| {
-                        s.push_toast("Agent setup task error", Some(msg), StatusTone::Danger);
-                    });
-                }
-            }
+                        patch.map_err(|err| err.to_string())
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                let (message, tone, preview) = match patch {
+                    Ok(patch) if dry_run => (
+                        format!("Preview of {}", patch.target_path.display()),
+                        StatusTone::Info,
+                        Some(patch),
+                    ),
+                    Ok(patch) => {
+                        if let Some(model) = result_model.as_deref() {
+                            s.saved_agent_targets.insert(result_id.clone(), model.to_string());
+                            s.remember_saved_agent_model(model);
+                        }
+                        let mut message = if result_id == "pi" {
+                            format!("Registered {} in {}. Use the launch command or select it with /model in Pi.", result_model.as_deref().unwrap_or("the model"), patch.target_path.display())
+                        } else {
+                            format!("Saved {} to {}. Start a new agent session to use it.", result_model.as_deref().unwrap_or("the configuration"), patch.target_path.display())
+                        };
+                        if saved_in_router.is_some_and(|result| result.is_err()) {
+                            message.push_str(" The agent file was saved, but the router could not remember this selection.");
+                        }
+                        (
+                            message,
+                            StatusTone::Success,
+                            None,
+                        )
+                    }
+                    Err(err) => (err, StatusTone::Danger, None),
+                };
+                s.agent_setup_feedback = Some(AgentSetupFeedback {
+                    agent_id: result_id,
+                    message,
+                    tone,
+                    preview,
+                });
+            });
         }
 
         BackendCommand::SaveResilience(resilience) => {
@@ -1336,145 +1392,181 @@ async fn handle_command(
             });
         }
 
-        BackendCommand::StartOAuth(provider_id) => {
-            let Some(spec) = ProviderRegistry::global().get(&provider_id) else {
-                handle.update(move |s, _| {
-                    let msg = format!("Provider '{provider_id}' not found in catalog.");
-                    s.add_provider_modal.error = Some(msg.clone());
-                    s.push_toast("OAuth unavailable", Some(msg), StatusTone::Warning);
-                });
-                return;
-            };
-
-            if spec.supports_oauth_pkce() {
-                let redirect = default_redirect_uri(spec);
-                match build_pkce_authorize_url(spec, &redirect) {
-                    Ok(pkce) => {
-                        let url = pkce.authorize_url;
-                        let name = spec.name.clone();
-                        handle.update(move |s, tx| {
-                            s.add_provider_modal.oauth_url = Some(url.clone());
-                            s.add_provider_modal.error = None;
-                            let _ = tx.open_url(&url);
-                            s.push_toast(
-                                format!("OAuth PKCE ready for {name}"),
-                                Some(
-                                    "Opened authorization link in your default browser."
-                                        .to_string(),
-                                ),
-                                StatusTone::Info,
-                            );
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        handle.update(move |s, _| {
-                            s.add_provider_modal.error = Some(msg.clone());
-                            s.push_toast("OAuth PKCE error", Some(msg), StatusTone::Danger);
-                        });
-                    }
-                }
-            } else if spec.supports_device_code() {
-                let state_cl = state.clone();
-                let handle_cl = handle.clone();
-                let gw_running = running_server.is_some() || *attached_external;
-                tokio::spawn(async move {
-                    match start_device_code_flow(&state_cl.http_client, spec).await {
-                        Ok(device) => {
-                            let verify_url = device
-                                .verification_uri_complete
-                                .clone()
-                                .unwrap_or_else(|| device.verification_uri.clone());
-                            let user_code = device.user_code.clone();
-                            let name = spec.name.clone();
-                            let url_for_ui = verify_url.clone();
-
-                            handle_cl.update(move |s, tx| {
-                                s.add_provider_modal.oauth_url = Some(url_for_ui.clone());
-                                s.add_provider_modal.error = None;
-                                let _ = tx.open_url(&url_for_ui);
-                                s.push_toast(
-                                    format!("Enter device code {user_code}"),
-                                    Some(format!("Authorize {name} at {verify_url}")),
-                                    StatusTone::Info,
-                                );
-                            });
-
-                            // Poll in background so completing authorization auto-saves the account.
-                            match poll_device_code_token(&state_cl.http_client, spec, &device).await
-                            {
-                                Ok(token) => {
-                                    let account = ProviderAccountConfig {
-                                        id: format!("acct-{}-oauth", spec.id),
-                                        provider_id: spec.id.clone(),
-                                        label: format!("{} (OAuth)", spec.name),
-                                        oauth_access_token: Some(token.access_token),
-                                        oauth_refresh_token: token.refresh_token,
-                                        oauth_expires_at: token.expires_at,
-                                        models: spec
-                                            .default_models
-                                            .iter()
-                                            .take(6)
-                                            .cloned()
-                                            .collect(),
-                                        ..ProviderAccountConfig::default()
-                                    };
-                                    if state_cl.storage.upsert_provider_account(&account).is_ok() {
-                                        let _ = state_cl.reload_config();
-                                        let snap =
-                                            collect_snapshot(&state_cl, gw_running, false).await;
-                                        let name_done = spec.name.clone();
-                                        handle_cl.update(move |s, _| {
-                                            apply_snapshot_to_state(s, snap, false);
-                                            s.add_provider_modal.close();
-                                            s.push_toast(
-                                                format!("Connected {name_done}"),
-                                                Some(
-                                                    "OAuth device authorization complete."
-                                                        .to_string(),
-                                                ),
-                                                StatusTone::Success,
-                                            );
-                                        });
-                                    }
-                                }
-                                Err(poll_err) => {
-                                    let msg = poll_err.to_string();
-                                    handle_cl.update(move |s, _| {
-                                        s.add_provider_modal.error = Some(msg.clone());
-                                        s.push_toast(
-                                            "OAuth authorization incomplete",
-                                            Some(msg),
-                                            StatusTone::Warning,
-                                        );
-                                    });
-                                }
+        BackendCommand::StartOAuth {
+            provider_id,
+            attempt,
+            mut cancelled,
+        } => {
+            let handle = handle.clone();
+            let client = state.http_client.clone();
+            tokio::spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => return,
+                    result = async {
+                        let spec = ProviderRegistry::global().get(&provider_id)
+                            .ok_or_else(|| ur_core::UrError::provider_not_found(&provider_id))?;
+                        match OAuthLoginFlow::for_provider(spec) {
+                            Some(OAuthLoginFlow::Browser) => {
+                                let redirect = default_redirect_uri(spec);
+                                crate::oauth::browser_login(&client, spec, &redirect, |url| {
+                                    show_oauth_url(&handle, attempt, url, None);
+                                }).await
                             }
+                            Some(OAuthLoginFlow::DeviceCode | OAuthLoginFlow::BrowserPolling) => {
+                                let device = start_device_code_flow(&client, spec).await?;
+                                let url = device.verification_uri_complete.clone()
+                                    .unwrap_or_else(|| device.verification_uri.clone());
+                                if !url::Url::parse(&url).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some()) {
+                                    return Err(ur_core::UrError::auth("Provider returned an invalid sign-in URL"));
+                                }
+                                let user_code = (!device.user_code.is_empty()).then(|| device.user_code.clone());
+                                show_oauth_url(&handle, attempt, url, user_code);
+                                poll_device_code_token(&client, spec, &device).await
+                            }
+                            None => Err(ur_core::UrError::auth("This provider has no compatible desktop sign-in configuration")),
+                        }
+                    } => result,
+                };
+                handle.update(move |s, _| {
+                    if !s.add_provider_modal.matches_oauth(attempt) {
+                        return;
+                    }
+                    match result {
+                        Ok(token) => {
+                            let account_id = s
+                                .selected_provider_id
+                                .as_ref()
+                                .filter(|id| {
+                                    s.config
+                                        .providers
+                                        .iter()
+                                        .any(|a| &a.id == *id && a.provider_id == provider_id)
+                                })
+                                .cloned();
+                            s.send_cmd(BackendCommand::CompleteOAuth {
+                                provider_id,
+                                account_id,
+                                attempt,
+                                cancelled,
+                                token: Box::new(token),
+                            });
                         }
                         Err(err) => {
-                            let msg = err.to_string();
-                            handle_cl.update(move |s, _| {
-                                s.add_provider_modal.error = Some(msg.clone());
-                                s.push_toast(
-                                    "Device authorization failed",
-                                    Some(msg),
-                                    StatusTone::Danger,
-                                );
-                            });
+                            s.add_provider_modal.clear_oauth();
+                            s.add_provider_modal.error = Some(err.to_string());
                         }
                     }
                 });
-            } else {
-                let name = spec.name.clone();
-                handle.update(move |s, _| {
-                    let msg =
-                        format!("{name} uses API key or cookie authentication rather than OAuth.");
-                    s.add_provider_modal.error = Some(msg.clone());
-                    s.push_toast("OAuth not supported", Some(msg), StatusTone::Warning);
-                });
+            });
+        }
+
+        BackendCommand::CompleteOAuth {
+            provider_id,
+            account_id,
+            attempt,
+            cancelled,
+            token,
+        } => {
+            if *cancelled.borrow() {
+                return;
             }
+            let Some(spec) = ProviderRegistry::global().get(&provider_id) else {
+                return;
+            };
+            let id = account_id.unwrap_or_else(|| format!("acct-{}-oauth", spec.id));
+            let mut account = state
+                .storage
+                .get_provider_account(&id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| ProviderAccountConfig {
+                    id,
+                    provider_id: spec.id.clone(),
+                    label: format!("{} (OAuth)", spec.name),
+                    ..Default::default()
+                });
+            account.oauth_expires_at = None;
+            apply_token_to_account(&mut account, &token);
+            let saved = save_provider_account(state, &account, *attached_external).await;
+            let name = spec.name.clone();
+            let snapshot = if saved.is_ok() {
+                Some(
+                    collect_snapshot(state, running_server.is_some() || *attached_external, false)
+                        .await,
+                )
+            } else {
+                None
+            };
+            handle.update(move |s, _| {
+                if let Some(snap) = snapshot {
+                    apply_snapshot_to_state(s, snap, false);
+                }
+                if s.add_provider_modal.matches_oauth(attempt) {
+                    match saved {
+                        Ok(()) => {
+                            s.add_provider_modal.close();
+                            s.push_toast(format!("Connected {name}"), None, StatusTone::Success);
+                        }
+                        Err(err) => {
+                            s.add_provider_modal.clear_oauth();
+                            s.add_provider_modal.error = Some(err);
+                        }
+                    }
+                }
+            });
         }
     }
+}
+
+fn show_oauth_url(handle: &AppHandle<AppState>, attempt: Uuid, url: String, code: Option<String>) {
+    handle.update(move |s, tx| {
+        if s.add_provider_modal.matches_oauth(attempt) {
+            s.add_provider_modal.oauth_url = Some(url.clone());
+            s.add_provider_modal.oauth_code = code;
+            let _ = tx.open_url(&url);
+        }
+    });
+}
+
+async fn save_provider_account(
+    state: &GatewayState,
+    account: &ProviderAccountConfig,
+    attached_external: bool,
+) -> Result<(), String> {
+    if attached_external {
+        // The running daemon owns its active routing config and reloads it via this API.
+        let url = format!("{}/api/v1/providers/accounts", state.gateway_base_url());
+        let mut payload = serde_json::json!(account);
+        // An explicit empty value clears the model list or endpoint override.
+        payload["models"] = serde_json::json!(account.models);
+        payload["refresh_models"] = serde_json::json!(false);
+        payload["base_url_override"] =
+            serde_json::json!(account.base_url_override.as_deref().unwrap_or_default());
+        state
+            .http_client
+            .post(url)
+            .json(&payload)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    } else {
+        state
+            .storage
+            .upsert_provider_account(account)
+            .map_err(|err| err.to_string())
+    }?;
+    state.reload_config().map_err(|err| err.to_string())?;
+    if account.enabled {
+        let state = state.clone();
+        let account = account.clone();
+        tokio::spawn(async move {
+            state.refresh_provider_models(&account).await;
+        });
+    }
+    Ok(())
 }
 
 // ── Snapshot Collection & Helpers ──────────────────────────────────────────────
@@ -1519,6 +1611,12 @@ async fn collect_snapshot(
         } else {
             None
         };
+        let (saved_agent_targets, last_saved_agent_target) = if detect_agents {
+            let (targets, last) = load_saved_agent_targets(&storage);
+            (Some(targets), last)
+        } else {
+            (None, None)
+        };
         (
             config,
             revision,
@@ -1528,24 +1626,38 @@ async fn collect_snapshot(
             log_details,
             api_keys,
             agents,
+            saved_agent_targets,
+            last_saved_agent_target,
         )
     })
     .await;
 
-    let (config, revision, usage_opt, timeseries, logs, log_details, api_keys, agents_opt) =
-        match db_bundle {
-            Ok(b) => b,
-            Err(_) => (
-                state.current_config(),
-                String::new(),
-                None,
-                Vec::new(),
-                Vec::new(),
-                HashMap::new(),
-                Vec::new(),
-                None,
-            ),
-        };
+    let (
+        config,
+        revision,
+        usage_opt,
+        timeseries,
+        logs,
+        log_details,
+        api_keys,
+        agents_opt,
+        saved_agent_targets,
+        last_saved_agent_target,
+    ) = match db_bundle {
+        Ok(b) => b,
+        Err(_) => (
+            state.current_config(),
+            String::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+        ),
+    };
 
     let health = state
         .routing
@@ -1553,6 +1665,16 @@ async fn collect_snapshot(
         .health_snapshots(&config.providers);
     let mut status = state.status_snapshot();
     status.running = gateway_running;
+
+    let discovered_models = config
+        .providers
+        .iter()
+        .filter_map(|account| {
+            state
+                .discovered_models(account)
+                .map(|models| (account.id.clone(), models))
+        })
+        .collect();
 
     GatewaySnapshot {
         config,
@@ -1565,6 +1687,9 @@ async fn collect_snapshot(
         log_details,
         api_keys,
         agents: agents_opt.unwrap_or_default(),
+        saved_agent_targets,
+        last_saved_agent_target,
+        discovered_models,
         gateway_running,
     }
 }
@@ -1572,6 +1697,7 @@ async fn collect_snapshot(
 fn apply_snapshot_to_state(s: &mut AppState, snap: GatewaySnapshot, initial: bool) {
     s.gateway_running = snap.gateway_running;
     s.status = snap.status;
+    s.discovered_models = snap.discovered_models;
     s.apply_gateway_config(snap.config, snap.revision);
     s.health = snap.health;
     if let Some(usage) = snap.usage {
@@ -1593,6 +1719,21 @@ fn apply_snapshot_to_state(s: &mut AppState, snap: GatewaySnapshot, initial: boo
     if !snap.agents.is_empty() {
         s.agents = snap.agents;
     }
+    let mut should_hydrate = false;
+    let mut last_target = None;
+    if let Some(targets) = snap.saved_agent_targets {
+        s.saved_agent_targets = targets;
+        should_hydrate = true;
+    }
+    if let Some(last) = snap.last_saved_agent_target {
+        should_hydrate = true;
+        if !last.is_empty() {
+            last_target = Some(last);
+        }
+    }
+    if should_hydrate {
+        s.hydrate_agent_selection(last_target.as_deref());
+    }
     if initial {
         s.live_rps.set_instant("0.0 req/s");
         s.live_tps.set_instant("0 tok/s");
@@ -1601,6 +1742,34 @@ fn apply_snapshot_to_state(s: &mut AppState, snap: GatewaySnapshot, initial: boo
         }
         s.run_local_simulation();
     }
+}
+
+/// KV key for the last successfully saved agent target, used to prefill the
+/// model pickers on startup even when no agent is currently selected.
+const LAST_AGENT_TARGET_KEY: &str = "desktop.last-agent-target";
+
+fn agent_target_key(id: &str) -> String {
+    format!("desktop.agent-target.{id}")
+}
+
+fn save_agent_target(storage: &Storage, id: &str, model: &str) -> ur_core::UrResult<()> {
+    storage.kv_set(&agent_target_key(id), model)?;
+    storage.kv_set(LAST_AGENT_TARGET_KEY, model)
+}
+
+fn load_saved_agent_targets(storage: &Storage) -> (HashMap<String, String>, Option<String>) {
+    let targets = all_agents()
+        .iter()
+        .filter_map(|spec| {
+            storage
+                .kv_get(&agent_target_key(spec.id))
+                .ok()
+                .flatten()
+                .map(|target| (spec.id.to_string(), target))
+        })
+        .collect();
+    let last = storage.kv_get(LAST_AGENT_TARGET_KEY).ok().flatten();
+    (targets, last)
 }
 
 fn detect_agent_rows(base_url: &str, api_key: &str) -> Vec<AgentRowView> {
@@ -1678,4 +1847,91 @@ fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_agent_targets_round_trip_through_kv() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        save_agent_target(&storage, "pi", "workbuddy/kimi-k3.2-flash").expect("save target");
+
+        assert_eq!(
+            storage.kv_get(&agent_target_key("pi")).unwrap().as_deref(),
+            Some("workbuddy/kimi-k3.2-flash")
+        );
+        let (targets, last) = load_saved_agent_targets(&storage);
+        assert_eq!(
+            targets.get("pi").map(String::as_str),
+            Some("workbuddy/kimi-k3.2-flash")
+        );
+        assert_eq!(last.as_deref(), Some("workbuddy/kimi-k3.2-flash"));
+    }
+
+    #[test]
+    fn load_saved_agent_targets_ignores_unknown_agent_keys() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .kv_set("desktop.agent-target.not-a-real-agent", "workbuddy/ghost")
+            .unwrap();
+
+        let (targets, last) = load_saved_agent_targets(&storage);
+
+        assert!(targets.is_empty());
+        assert!(last.is_none());
+    }
+
+    #[test]
+    fn apply_snapshot_hydrates_saved_setup_from_startup_data() {
+        let gateway = GatewayState::in_memory(UltimateConfig::default()).expect("gateway state");
+        let mut state = AppState::new();
+        let spec = ur_agents::find_agent("opencode").expect("opencode spec");
+        let mut row = AgentRowView::from_spec(spec, &state.gateway_base_url(), "ur-local-key");
+        row.installed = true;
+        row.configured_for_ur = true;
+        let mut saved = HashMap::new();
+        saved.insert("opencode".to_string(), "workbuddy/kimi-k3.2-flash".to_string());
+        let snap = GatewaySnapshot {
+            config: UltimateConfig::default(),
+            revision: String::new(),
+            status: gateway.status_snapshot(),
+            health: Vec::new(),
+            usage: None,
+            timeseries: Vec::new(),
+            logs: Vec::new(),
+            log_details: HashMap::new(),
+            api_keys: Vec::new(),
+            agents: vec![row],
+            saved_agent_targets: Some(saved),
+            last_saved_agent_target: Some("workbuddy/kimi-k3.2-flash".to_string()),
+            discovered_models: HashMap::new(),
+            gateway_running: false,
+        };
+
+        apply_snapshot_to_state(&mut state, snap, true);
+
+        assert_eq!(
+            state.saved_agent_targets.get("opencode").map(String::as_str),
+            Some("workbuddy/kimi-k3.2-flash")
+        );
+        assert_eq!(state.selected_agent_id.as_deref(), Some("opencode"));
+        assert_eq!(
+            state.agent_model_selection.provider_id.as_deref(),
+            Some("workbuddy")
+        );
+        assert_eq!(
+            state.agent_model_selection.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+        assert_eq!(
+            state.last_saved_agent_model.provider_id.as_deref(),
+            Some("workbuddy")
+        );
+        assert_eq!(
+            state.last_saved_agent_model.model_id.as_deref(),
+            Some("kimi-k3.2-flash")
+        );
+    }
 }

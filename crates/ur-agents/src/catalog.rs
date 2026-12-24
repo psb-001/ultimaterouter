@@ -314,7 +314,7 @@ fn build_catalog() -> Vec<AgentSpec> {
             supports_auto_patch: true,
             supports_acp: true,
             launch_command: Some("opencode"),
-            setup_instructions: "Run `ur agent setup opencode` to register the `ultimate-router` provider in ~/.config/opencode/opencode.json.",
+            setup_instructions: "Run `ur agents setup opencode --model {model}` to configure OpenCode, then restart it.",
             sources: vec!["claude-code-router", "9router", "omniroute"],
         },
         // 5. Cline

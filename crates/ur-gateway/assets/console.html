@@ -324,6 +324,26 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .provider-identity {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--kumo-text-strong);
+    }
+    .provider-mark {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 24px;
+      height: 24px;
+      border: 1px solid var(--kumo-hairline);
+      border-radius: 6px;
+      background: var(--kumo-control);
+      font-size: 9px;
+      font-weight: 600;
+    }
+    .provider-mark svg { display: block; }
+
     .truncate {
       overflow: hidden;
       text-overflow: ellipsis;
@@ -2589,7 +2609,7 @@
       { id: 'providers', label: 'Providers', desc: 'Manage provider credentials, test endpoints, and browse the model catalog.' },
       { id: 'routing', label: 'Routing & Simulator', desc: 'Dry-run live route decisions and edit scenario routing targets.' },
       { id: 'combos', label: 'Combos', desc: 'Orchestrate multi-provider fallback chains, weighted pools, and cost policies.' },
-      { id: 'agents', label: 'Coding Agents', desc: 'One-click setup for Claude Code, Codex, OpenCode, Cursor, Aider, and more.' },
+      { id: 'agents', label: 'Coding agents', desc: '' },
       { id: 'logs', label: 'Live Logs', desc: 'Real-time SSE request stream with latency, token, and trace inspection.' },
       { id: 'usage', label: 'Usage & Cost', desc: 'Spend, token volume, and provider share analytics.' },
       { id: 'config', label: 'Config & API Keys', desc: 'Edit raw gateway JSON configuration, import CCR settings, and manage client API keys.' }
@@ -2622,6 +2642,13 @@
       simBusy: false,
       combos: [],
       agents: [],
+      agentProviders: [],
+      agentId: '',
+      agentProviderId: '',
+      agentModel: '',
+      agentGuide: '',
+      agentDrafts: new Map(),
+      lastAgentModel: null,
       logs: [],
       logFilter: { q: '', status: 'all', limit: 100 },
       usage: null,
@@ -3013,7 +3040,17 @@
 
     async function loadAgents() {
       const data = await api('/api/v1/agents');
-      state.agents = unpackList(data, ['items', 'agents', 'data']);
+      state.agents = unpackList(data, ['items', 'agents', 'data'])
+        .sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured))
+          || Number(Boolean(b.installed)) - Number(Boolean(a.installed)));
+      state.agentProviders = data?.model_providers || [];
+      if (!state.agents.some(ag => ag.id === state.agentId)) {
+        selectSetupAgent(state.agents[0]?.id || '');
+      }
+      if (!state.agentProviders.some(p => p.id === state.agentProviderId)) {
+        state.agentProviderId = '';
+        state.agentModel = '';
+      }
       updateSidebarCounts();
     }
 
@@ -3141,8 +3178,20 @@
       }
 
       if (kind === 'config-reloaded') {
-        toast('Config reloaded', 'Gateway configuration updated.', 'info', 2800);
-        if (state.view === 'config') loadConfig().then(renderView).catch(() => {});
+        if (state.view === 'agents') {
+          loadAgents().then(() => {
+            if (state.view !== 'agents') return;
+            const input = document.activeElement;
+            const provider = state.agentProviders.find(p => p.id === state.agentProviderId);
+            if (input?.id === 'setup-agent-model' && input.list && provider?.accepts_custom_model) {
+              input.list.replaceChildren(...provider.models.map(id => new Option(id, id)));
+            } else {
+              renderView();
+            }
+          }).catch(() => {});
+        } else if (state.view === 'config') {
+          loadConfig().then(() => { if (state.view === 'config') renderView(); }).catch(() => {});
+        }
         return;
       }
 
@@ -3497,6 +3546,13 @@
     }
 
     /* ---- 2. PROVIDERS ---- */
+    function providerMark(key, name) {
+      const mark = key
+        ? `<svg width="14" height="14" viewBox="0 0 24 24"><use href="/ui/provider-icons.svg#provider-${esc(encodeURIComponent(key))}"></use></svg>`
+        : esc(Array.from(name.trim()).slice(0, 2).join('').toUpperCase() || '?');
+      return `<span class="provider-mark" aria-hidden="true">${mark}</span>`;
+    }
+
     function renderProviders() {
       const cats = new Set(['all']);
       for (const p of state.providersCatalog) {
@@ -3550,9 +3606,10 @@
                       const enabled = acc.enabled !== false;
                       const endpoint = acc.base_url_override || acc.base_url || '';
                       const authBadge = acc.auth_type || (acc.oauth_access_token ? 'oauth' : acc.api_key ? 'api_key' : 'none');
+                      const name = acc.provider_name || acc.provider_id || acc.provider || id;
                       return `
                         <tr>
-                          <td style="font-weight:500;color:var(--kumo-text-strong);" class="truncate">${esc(acc.provider_name || acc.provider_id || acc.provider || id)}</td>
+                          <td><div class="provider-identity">${providerMark(acc.icon_key, name)}<span class="truncate">${esc(name)}</span></div></td>
                           <td class="mono-xs truncate" title="${esc(acc.label || acc.name || id)}">${esc(acc.label || acc.name || middleTruncate(id, 20))}</td>
                           <td><span class="badge badge-secondary">${esc(authBadge)}</span></td>
                           <td class="mono-xs truncate" style="color:var(--kumo-text-subtle);" title="${esc(endpoint || 'Default upstream')}">${esc(endpoint ? middleTruncate(endpoint, 32) : 'Default upstream')}</td>
@@ -3634,8 +3691,13 @@
                       return `
                         <tr>
                           <td>
-                            <div style="font-weight:500;color:var(--kumo-text-strong);" class="truncate">${esc(name)}</div>
-                            <div class="mono-xs truncate" style="color:var(--kumo-text-subtle);">${esc(pid)}</div>
+                            <div class="provider-identity">
+                              ${providerMark(p.icon_key, name)}
+                              <div class="truncate">
+                                <div class="truncate">${esc(name)}</div>
+                                <div class="mono-xs truncate" style="color:var(--kumo-text-subtle);">${esc(pid)}</div>
+                              </div>
+                            </div>
                           </td>
                           <td><span class="badge badge-secondary">${esc(p.category || 'cloud')}</span></td>
                           <td><span class="badge badge-info">${esc(p.protocol || p.format || p.api_format || 'openai')}</span></td>
@@ -3924,100 +3986,79 @@
     }
 
     /* ---- 5. CODING AGENTS ---- */
+    function selectSetupAgent(id) {
+      if (state.agentId === id) return;
+      if (state.agentId) {
+        state.agentDrafts.set(state.agentId, { providerId: state.agentProviderId, model: state.agentModel });
+      }
+      const choice = state.agentDrafts.get(id) || state.lastAgentModel;
+      state.agentId = id;
+      state.agentProviderId = choice?.providerId || '';
+      state.agentModel = choice?.model || '';
+      state.agentGuide = '';
+    }
+
+    function agentModelIsValid(provider, model) {
+      return !!provider && !!model && model !== '*' && !/\s/.test(model) &&
+        (provider.accepts_custom_model || provider.models.includes(model));
+    }
+
+    function agentModelControl(provider) {
+      const options = provider.models.map(id => `<option value="${esc(id)}"${id === state.agentModel ? ' selected' : ''}>${esc(id)}</option>`).join('');
+      if (provider.accepts_custom_model) {
+        return `<input id="setup-agent-model" class="input" list="setup-agent-model-options" value="${esc(state.agentModel)}" placeholder="Choose or enter a model ID" autocomplete="off">
+          <datalist id="setup-agent-model-options">${options}</datalist>`;
+      }
+      return `<select id="setup-agent-model" class="select"><option value="">Choose a model</option>${options}</select>`;
+    }
+
     function renderAgents() {
-      const host = state.status?.host || '127.0.0.1';
-      const port = state.status?.port || 3456;
-      const baseUrl = `http://${host}:${port}`;
-
+      const agent = state.agents.find(ag => ag.id === state.agentId);
+      const provider = state.agentProviders.find(p => p.id === state.agentProviderId);
+      const modelValid = agentModelIsValid(provider, state.agentModel);
+      const last = state.lastAgentModel;
+      const canReuse = last && agentModelIsValid(state.agentProviders.find(p => p.id === last.providerId), last.model) &&
+        (last.providerId !== state.agentProviderId || last.model !== state.agentModel);
       return `
-        ${pageHeaderHtml('agents', `
-          <button type="button" class="btn btn-secondary btn-sm" data-action="copy-text" data-copy="${esc(baseUrl + '/v1')}">
-            <span class="btn-stack">
-              <span data-state-slot="idle">Copy OpenAI Base URL</span>
-              <span data-state-slot="busy">Copied</span>
-            </span>
-          </button>
-        `)}
-
-        ${state.agents.length === 0 ? `
-          <div class="layer-card">
-            <div class="layer-card-primary">
-              <div class="empty-state">
-                <div class="empty-icon">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        ${pageHeaderHtml('agents')}
+        <div class="layer-card" style="max-width:600px">
+          <div class="layer-card-primary">
+            <div class="layer-card-body" style="display:grid;gap:16px">
+              ${agent ? `
+                <div class="field">
+                  <label class="field-label" for="setup-agent-id">Agent</label>
+                  <select class="select" id="setup-agent-id">
+                    ${state.agents.map(ag => `<option value="${esc(ag.id)}"${ag.id === agent.id ? ' selected' : ''}>${esc(ag.name)}${ag.configured ? ' (configured)' : ag.installed ? ' (installed)' : ''}</option>`).join('')}
+                  </select>
                 </div>
-                <div class="empty-title">No agents reported by gateway</div>
-                <div class="empty-desc">Verify <code class="mono-xs">GET /api/v1/agents</code> is active, or point any OpenAI/Anthropic compatible CLI directly to <code class="mono-xs">${esc(baseUrl)}</code>.</div>
-              </div>
+                ${state.agentProviders.length ? `
+                  <div class="field">
+                    <label class="field-label" for="setup-agent-provider">Provider</label>
+                    <select class="select" id="setup-agent-provider">
+                      <option value="">Choose a provider</option>
+                      ${state.agentProviders.map(p => `<option value="${esc(p.id)}"${p.id === state.agentProviderId ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}
+                    </select>
+                  </div>
+                  ${provider ? `
+                    <div class="field">
+                      <label class="field-label" for="setup-agent-model">Model</label>
+                      ${agentModelControl(provider)}
+                    </div>
+                    <div>
+                      <button type="button" class="btn btn-primary" data-action="setup-agent"${modelValid ? '' : ' disabled'}>
+                        ${agent.auto_patchable ? 'Save setup' : 'Show setup instructions'}
+                      </button>
+                      <button type="button" class="btn btn-secondary" data-action="refresh-agent-models">Refresh models</button>
+                    </div>` : ''}
+                  ${canReuse ? '<div><button type="button" class="btn btn-secondary" data-action="reuse-agent-model">Use last saved model</button></div>' : ''}
+                  ${state.agentGuide ? `<pre id="setup-agent-guide" class="code-snippet" style="white-space:pre-wrap">${esc(state.agentGuide)}</pre>` : ''}
+                ` : `
+                  <p>Connect a provider to choose a model.</p>
+                  <div><button type="button" class="btn btn-primary" data-nav="providers">Add provider</button></div>`}
+              ` : '<p>No agents available.</p>'}
             </div>
           </div>
-        ` : `
-          <div class="grid-3">
-            ${state.agents.map((ag) => {
-              const id = ag.id || ag.agent_id || ag.name || '';
-              const name = ag.display_name || ag.name || id;
-              const initials = name.slice(0, 2).toUpperCase();
-              const detected = Boolean(ag.installed ?? ag.detected);
-              const configured = Boolean(ag.configured);
-              const protocol = ag.protocol || ag.format || 'openai';
-              const cfgPath = ag.config_path || ag.path || '';
-              const envCmd = ag.env_snippet || (protocol.toLowerCase().includes('anthropic')
-                ? `ANTHROPIC_BASE_URL=${baseUrl}`
-                : `OPENAI_BASE_URL=${baseUrl}/v1`);
-
-              return `
-                <div class="layer-card">
-                  <div class="layer-card-header">
-                    <div class="layer-card-header-left">
-                      <span class="badge badge-info">${esc(protocol)}</span>
-                    </div>
-                    <span class="badge badge-dot">
-                      <span class="status-dot ${configured ? 'success' : detected ? 'info' : ''}"></span>
-                      ${configured ? 'Configured' : detected ? 'Installed' : 'Available'}
-                    </span>
-                  </div>
-                  <div class="layer-card-primary" style="flex:1;display:flex;flex-direction:column;">
-                    <div class="layer-card-body" style="flex:1;display:flex;flex-direction:column;gap:12px;">
-                      <div class="agent-card-top">
-                        <div class="agent-title-row">
-                          <div class="agent-icon">${esc(initials)}</div>
-                          <div style="min-width:0;">
-                            <div style="font-size:15px;font-weight:600;color:var(--kumo-text-strong);" class="truncate">${esc(name)}</div>
-                            <div class="mono-xs truncate" style="color:var(--kumo-text-subtle);">${esc(id)}</div>
-                          </div>
-                        </div>
-                      </div>
-                      ${ag.description ? `<p style="font-size:13px;color:var(--kumo-text-subtle);">${esc(ag.description)}</p>` : ''}
-                      ${cfgPath ? `
-                        <div style="font-size:12px;color:var(--kumo-text-subtle);" class="mono-xs truncate" title="${esc(cfgPath)}">
-                          Path: ${esc(middleTruncate(cfgPath, 34))}
-                        </div>
-                      ` : ''}
-                      <div class="code-snippet">
-                        <span class="truncate" title="${esc(envCmd)}">${esc(envCmd)}</span>
-                        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-copy="${esc(envCmd)}">
-                          <span class="btn-stack">
-                            <span data-state-slot="idle">Copy</span>
-                            <span data-state-slot="busy">Copied</span>
-                          </span>
-                        </button>
-                      </div>
-                      <div style="margin-top:auto;padding-top:4px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                        <button type="button" class="btn ${configured ? 'btn-secondary' : 'btn-primary'} btn-sm" style="width:100%;" data-action="setup-agent" data-id="${esc(id)}" data-name="${esc(name)}">
-                          <span class="btn-stack">
-                            <span data-state-slot="idle">${configured ? 'Re-apply Setup' : 'One-Click Setup'}</span>
-                            <span data-state-slot="busy">Configuring…</span>
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              `;
-            }).join('')}
-          </div>
-        `}
-      `;
+        </div>`;
     }
 
     /* ---- 6. LIVE LOGS ---- */
@@ -4824,8 +4865,11 @@
           group: 'Agents',
           id: `agent:${aid}`,
           title: `Setup ${aname}`,
-          desc: 'One-click coding agent setup',
-          run: () => runAgentSetup(aid, aname)
+          desc: 'Choose a provider and model',
+          run: () => {
+            selectSetupAgent(aid);
+            navigate('agents');
+          }
         });
       }
       return items;
@@ -4910,22 +4954,55 @@
       }
     }
 
-    async function runAgentSetup(agentId, agentName, btn = null) {
-      btn?.setAttribute('data-busy', 'true');
-      if (btn) btn.disabled = true;
+    async function runAgentSetup(btn) {
+      const agent = state.agents.find(ag => ag.id === state.agentId);
+      const provider = state.agentProviders.find(p => p.id === state.agentProviderId);
+      const model = state.agentModel.trim();
+      if (!agent || !agentModelIsValid(provider, model)) return;
+      btn.disabled = true;
       try {
-        const res = await api(`/api/v1/agents/${encodeURIComponent(agentId)}/setup`, { method: 'POST', body: {} });
-        const detail = res?.message || (res?.config_path ? `Updated ${res.config_path}` : 'Agent configured for Ultimate Router.');
-        toast(`${agentName || agentId} configured`, detail, 'success');
-        await loadAgents().catch(() => {});
-        renderView();
+        const res = await api(`/api/v1/agents/${encodeURIComponent(agent.id)}/setup`, {
+          method: 'POST', body: { model: `${provider.id}/${model}` }
+        });
+        if (res.auto_patched) {
+          state.lastAgentModel = { providerId: provider.id, model };
+          toast(`${agent.name} configured`, 'Restart this agent, or select another to reuse the model.', 'success');
+          await loadAgents().catch(() => {});
+        } else if (state.agentId === agent.id && state.agentProviderId === provider.id && state.agentModel === model) {
+          state.agentGuide = res.snippet?.config_preview || res.message || '';
+        }
+        if (state.view === 'agents') renderView();
       } catch (err) {
-        toast(`Setup failed (${agentName || agentId})`, err.message, 'error');
+        toast('Agent setup failed', err.message, 'error');
       } finally {
-        btn?.removeAttribute('data-busy');
-        if (btn) btn.disabled = false;
+        btn.disabled = false;
       }
     }
+
+    document.addEventListener('change', (event) => {
+      const id = event.target.id;
+      if (id === 'setup-agent-id' || id === 'setup-agent-provider') {
+        if (id === 'setup-agent-id') selectSetupAgent(event.target.value);
+        else {
+          state.agentProviderId = event.target.value;
+          state.agentModel = '';
+          state.agentGuide = '';
+        }
+        renderView();
+        document.getElementById(id)?.focus();
+      }
+    });
+
+    document.addEventListener('input', (event) => {
+      if (event.target.id !== 'setup-agent-model') return;
+      const model = event.target.value.trim();
+      state.agentModel = model;
+      state.agentGuide = '';
+      document.getElementById('setup-agent-guide')?.remove();
+      const btn = document.querySelector('[data-action="setup-agent"]');
+      const provider = state.agentProviders.find(p => p.id === state.agentProviderId);
+      if (btn) btn.disabled = !agentModelIsValid(provider, model);
+    });
 
     /* =========================================================================
        Delegated Global Event Wiring
@@ -5080,6 +5157,22 @@
           await loadProviders();
           renderView();
           break;
+        case 'refresh-agent-models': {
+          const id = state.agentProviderId;
+          actEl.disabled = true;
+          try {
+            const { results } = await api(`/api/v1/providers/${encodeURIComponent(id)}/refresh-models`, { method: 'POST' });
+            const found = results.some(r => r.ok && r.discovered_models?.length);
+            toast(found ? 'Models refreshed' : 'No model list returned', found ? '' : results.find(r => !r.ok)?.message || 'You can still enter a model ID if this provider allows it.', found ? 'success' : 'warning');
+            await loadAgents();
+            if (state.view === 'agents') renderView();
+          } catch (err) {
+            toast('Could not refresh models', err.message, 'error');
+          } finally {
+            actEl.disabled = false;
+          }
+          break;
+        }
         case 'test-account': {
           const id = actEl.getAttribute('data-id');
           actEl.setAttribute('data-busy', 'true');
@@ -5177,7 +5270,16 @@
           break;
         }
         case 'setup-agent':
-          await runAgentSetup(actEl.getAttribute('data-id'), actEl.getAttribute('data-name'), actEl);
+          await runAgentSetup(actEl);
+          break;
+        case 'reuse-agent-model':
+          if (state.lastAgentModel) {
+            state.agentProviderId = state.lastAgentModel.providerId;
+            state.agentModel = state.lastAgentModel.model;
+            state.agentGuide = '';
+            renderView();
+            document.getElementById('setup-agent-model')?.focus();
+          }
           break;
         case 'toggle-logs-pause':
           state.logsPaused = !state.logsPaused;

@@ -14,6 +14,9 @@
 
 mod bridge;
 mod components;
+#[cfg(target_os = "macos")]
+mod menu_bar;
+mod oauth;
 mod state;
 mod theme;
 mod views;
@@ -137,9 +140,26 @@ fn build_app(
     if let Some(rx) = cmd_rx {
         let handle = app.handle();
         let mut rx_slot = Some(rx);
+        #[cfg(target_os = "macos")]
+        let (app, mut menu_bar) = if rune::is_headless() {
+            (app, None)
+        } else {
+            match menu_bar::MenuBar::new(handle.clone()) {
+                Ok(menu_bar) => (app.keep_running(), Some(menu_bar)),
+                Err(err) => {
+                    tracing::warn!(%err, "macOS menu bar item unavailable");
+                    (app, None)
+                }
+            }
+        };
         app.on_ready(move |_win| {
             if let Some(receiver) = rx_slot.take() {
-                bridge::spawn_backend_bridge(handle.clone(), receiver);
+                bridge::spawn_backend_bridge(
+                    handle.clone(),
+                    receiver,
+                    #[cfg(target_os = "macos")]
+                    menu_bar.take(),
+                );
             }
         })
     } else {
@@ -1110,7 +1130,7 @@ fn execute_palette_action(s: &mut AppState, action: &ShellPaletteAction, tx: &mu
             }
             PaletteActionKind::SelectAgent(agent_id) => {
                 s.page = NavPage::Agents;
-                s.selected_agent_id = Some(agent_id.clone());
+                s.select_agent(agent_id);
             }
         },
     }
