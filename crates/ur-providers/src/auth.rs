@@ -108,6 +108,16 @@ impl OAuthLoginFlow {
                 && valid_endpoint(oauth.token_url.as_deref()))
             .then_some(Self::BrowserPolling);
         }
+        if spec.id == "mel" {
+            return (valid_endpoint(oauth.device_url.as_deref())
+                && valid_endpoint(oauth.token_url.as_deref()))
+            .then_some(Self::DeviceCode);
+        }
+        if uses_kilo_device_api(spec) {
+            return (valid_endpoint(oauth.device_url.as_deref())
+                && valid_endpoint(oauth.token_url.as_deref()))
+            .then_some(Self::DeviceCode);
+        }
         if oauth
             .client_id
             .as_deref()
@@ -126,6 +136,10 @@ impl OAuthLoginFlow {
             None
         }
     }
+}
+
+fn uses_kilo_device_api(spec: &ProviderSpec) -> bool {
+    matches!(spec.id.as_str(), "kilocode" | "megabrain")
 }
 
 fn default_device_expires_in() -> u64 {
@@ -219,6 +233,11 @@ pub fn build_pkce_authorize_url(
         qp.append_pair("state", &state);
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
+        if matches!(spec.id.as_str(), "codex" | "chatgpt") {
+            qp.append_pair("originator", "ultimate_router");
+            qp.append_pair("id_token_add_organizations", "true");
+            qp.append_pair("codex_cli_simplified_flow", "true");
+        }
 
         if is_google_auth {
             if !existing_keys.iter().any(|k| k == "access_type") {
@@ -341,6 +360,72 @@ pub async fn start_device_code_flow(
             ))
         })?;
 
+    if spec.id == "mel" {
+        let data = mel_post(client, device_url, serde_json::json!({})).await?;
+        let field = |name: &str| {
+            data[name]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| UrError::auth(format!("Mel did not return {name}")))
+        };
+        let url = field("activate_url")?;
+        if !url::Url::parse(&url).is_ok_and(|u| {
+            u.scheme() == "https" && matches!(u.host_str(), Some("openmel.dev" | "www.openmel.dev"))
+        }) {
+            return Err(UrError::auth("Invalid Mel approval URL"));
+        }
+        return Ok(DeviceCodeResponse {
+            device_code: field("device_token")?,
+            user_code: field("user_code")?,
+            verification_uri: url,
+            verification_uri_complete: None,
+            expires_in: data["expires_in"].as_u64().unwrap_or(600).clamp(1, 1800),
+            interval: data["interval"].as_u64().unwrap_or(2).clamp(1, 60),
+        });
+    }
+    if uses_kilo_device_api(spec) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Challenge {
+            code: String,
+            verification_url: String,
+            expires_in: Option<u64>,
+        }
+        let response = client
+            .post(device_url)
+            .header("Content-Type", "application/json")
+            .send()
+            .await
+            .map_err(|e| {
+                UrError::auth(format!("Device authorization failed: {}", e.without_url()))
+            })?;
+        if !response.status().is_success() {
+            return Err(UrError::auth(format!(
+                "{} device authorization failed (HTTP {})",
+                spec.name,
+                response.status()
+            )));
+        }
+        let data: Challenge = response
+            .json()
+            .await
+            .map_err(|_| UrError::auth("Invalid device authorization response"))?;
+        if data.code.trim().is_empty()
+            || !url::Url::parse(&data.verification_url)
+                .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+        {
+            return Err(UrError::auth("Invalid device code or sign-in URL"));
+        }
+        return Ok(DeviceCodeResponse {
+            device_code: data.code.clone(),
+            user_code: data.code,
+            verification_uri: data.verification_url.clone(),
+            verification_uri_complete: Some(data.verification_url),
+            expires_in: data.expires_in.unwrap_or(300).clamp(1, 1800),
+            interval: 3,
+        });
+    }
     let scope_joined = oauth.scopes.join(" ");
     let mut params: Vec<(&str, &str)> = Vec::new();
     if let Some(client_id) = oauth
@@ -379,6 +464,29 @@ pub async fn start_device_code_flow(
     Ok(parsed)
 }
 
+async fn mel_post(
+    client: &reqwest::Client,
+    endpoint: &str,
+    body: serde_json::Value,
+) -> UrResult<serde_json::Value> {
+    let response = client
+        .post(endpoint)
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| UrError::auth("Could not contact Mel sign-in service"))?;
+    match response.status().as_u16() {
+        200..=299 => response
+            .json()
+            .await
+            .map_err(|_| UrError::auth("Invalid Mel sign-in response")),
+        429 => Err(UrError::auth("Mel sign-in rate limited. Try again later.")),
+        410 => Err(UrError::auth("Mel code expired. Start sign-in again.")),
+        status => Err(UrError::auth(format!("Mel sign-in failed (HTTP {status})"))),
+    }
+}
+
 /// Execute a single non-blocking RFC 8628 device token poll request.
 pub async fn poll_device_code_once(
     client: &reqwest::Client,
@@ -396,6 +504,60 @@ pub async fn poll_device_code_once(
         return crate::tencent_login::poll(client, spec, device_code).await;
     }
 
+    if spec.id == "mel" {
+        let data = mel_post(
+            client,
+            token_url,
+            serde_json::json!({"device_token":device_code}),
+        )
+        .await?;
+        match data["status"].as_str() {
+            Some("pending") => return Ok(DeviceCodePollStatus::Pending),
+            Some("denied" | "cancelled" | "rejected") => {
+                return Err(UrError::auth("Mel sign-in denied"));
+            }
+            Some("expired") => return Err(UrError::auth("Mel code expired. Start sign-in again.")),
+            _ => (),
+        }
+        let token = data
+            .get("token")
+            .or_else(|| data.get("access_token"))
+            .ok_or_else(|| UrError::auth("Mel approval did not return a session token"))?;
+        return build_token_from_payload(&serde_json::json!({"access_token":token}), None)
+            .map(DeviceCodePollStatus::Authorized);
+    }
+    if uses_kilo_device_api(spec) {
+        let mut url = url::Url::parse(token_url)?;
+        url.path_segments_mut()
+            .map_err(|_| UrError::auth("Invalid device poll URL"))?
+            .pop_if_empty()
+            .push(device_code);
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| UrError::auth(format!("Device poll failed: {}", e.without_url())))?;
+        match response.status().as_u16() {
+            202 => return Ok(DeviceCodePollStatus::Pending),
+            403 => return Err(UrError::auth("Device authorization denied")),
+            410 => return Err(UrError::auth("Device code expired")),
+            429 => return Ok(DeviceCodePollStatus::SlowDown { extra_secs: 5 }),
+            200 => (),
+            status => return Err(UrError::auth(format!("Device poll failed (HTTP {status})"))),
+        }
+        let data: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| UrError::auth("Invalid device approval response"))?;
+        return match data["status"].as_str() {
+            Some("approved") => {
+                build_token_from_payload(&serde_json::json!({"access_token":data["token"]}), None)
+                    .map(DeviceCodePollStatus::Authorized)
+            }
+            Some("pending") => Ok(DeviceCodePollStatus::Pending),
+            _ => Err(UrError::auth("Unexpected device approval status")),
+        };
+    }
     let mut params: Vec<(&str, &str)> = vec![
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ("device_code", device_code),
@@ -503,8 +665,37 @@ pub fn is_token_expiring_soon(expires_at: Option<DateTime<Utc>>, margin_secs: i6
     exp <= threshold
 }
 
+// Routing hint only, never an authentication or authorization decision.
+pub(crate) fn codex_account_hint(jwt: &str) -> Option<String> {
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+    let id = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+        .as_str()
+        .or_else(|| claims["chatgpt_account_id"].as_str())?;
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| id.to_owned())
+}
+
 /// Write an `OAuthTokenResponse` into a `ProviderAccountConfig`.
 pub fn apply_token_to_account(account: &mut ProviderAccountConfig, token: &OAuthTokenResponse) {
+    if matches!(account.provider_id.as_str(), "codex" | "chatgpt") {
+        let hint = codex_account_hint(&token.access_token)
+            .or_else(|| token.id_token.as_deref().and_then(codex_account_hint));
+        if hint.is_some() || token.id_token.is_some() {
+            account
+                .extra_headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("ChatGPT-Account-Id"));
+            if let Some(id) = hint {
+                account
+                    .extra_headers
+                    .insert("ChatGPT-Account-Id".into(), id);
+            }
+        }
+    }
     account.oauth_access_token = Some(token.access_token.clone());
     if let Some(refresh) = &token.refresh_token {
         account.oauth_refresh_token = Some(refresh.clone());

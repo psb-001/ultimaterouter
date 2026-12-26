@@ -423,8 +423,12 @@ pub fn detect_pi_router_model(path: &Path, gateway_base_url: &str) -> Option<Str
         return None;
     }
     let models = provider["models"].as_array()?;
-    if models.len() != 1 { return None; }
-    Some(models[0]["id"].as_str()?.to_string())
+    let selected = models.first()?["id"].as_str()?;
+    if models.len() == 2 {
+        let (base, suffix) = selected.strip_suffix(')')?.rsplit_once('(')?;
+        if models[1]["id"] != base || suffix.parse::<ur_core::ThinkingLevel>().is_err() { return None; }
+    } else if models.len() != 1 { return None; }
+    Some(selected.to_owned())
 }
 
 fn inspect_config_file(path: &Path, gateway_base_url: &str) -> (bool, Option<String>) {

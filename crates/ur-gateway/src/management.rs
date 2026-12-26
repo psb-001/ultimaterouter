@@ -55,6 +55,7 @@ pub fn management_router() -> Router<GatewayState> {
         // Embedded Kumo Web Console
         .route("/ui", get(handle_ui))
         .route("/ui/provider-icons.svg", get(handle_provider_icons))
+        .route("/ui/brand.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], &include_bytes!("../../../docs/assets/logo-mark.png")[..]) }))
         // Gateway live status
         .route("/api/v1/status", get(handle_status))
         // Providers catalog, accounts, testing, custom nodes, OAuth, discovery
@@ -409,6 +410,7 @@ async fn handle_list_providers(
 struct UpsertAccountPayload {
     #[serde(default)]
     refresh_models: Option<bool>,
+    reasoning_effort: Option<String>,
     #[serde(default)]
     id: Option<String>,
     provider_id: String,
@@ -574,8 +576,16 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
             .or_else(|| existing.as_ref().and_then(|e| e.daily_budget_usd)),
     };
 
+    if payload.reasoning_effort.as_deref().is_some_and(|s| !matches!(s, "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")) {
+        return err_response(UrError::validation("Invalid reasoning effort"));
+    }
     if let Err(err) = state.storage.upsert_provider_account(&account) {
         return err_response(err);
+    }
+    if let Some(level) = payload.reasoning_effort {
+        let key = format!("reasoning.account.{}",account.id);
+        let result = if level == "default" { state.storage.kv_delete(&key).map(|_| ()) } else { state.storage.kv_set(&key,&level) };
+        if let Err(err) = result { return err_response(err); }
     }
     if let Err(err) = state.reload_config() {
         return err_response(err);

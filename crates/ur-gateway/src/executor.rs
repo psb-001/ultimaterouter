@@ -71,6 +71,7 @@ pub struct InferenceRequest {
 
 /// Result of a non-streaming upstream candidate invocation.
 struct NonStreamingOutcome {
+    mel_model: Option<String>,
     response: CanonicalResponse,
     egress_format: WireFormat,
     resolved_account_id: Option<String>,
@@ -91,6 +92,23 @@ pub async fn execute_inference(state: GatewayState, req: InferenceRequest) -> Ur
     }
 
     let requested_model = canonical.model.clone();
+    // Resolve on every request, including requests from already-running clients.
+    if let Some(agent) = requested_model.strip_prefix("ur-live-") {
+        if agent.is_empty()
+            || !agent
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(UrError::validation("Invalid live agent route"));
+        }
+        canonical.model = state
+            .storage
+            .kv_get(&format!("desktop.agent-target.{agent}"))?
+            .filter(|target| target.contains('/'))
+            .ok_or_else(|| {
+                UrError::validation("Save this agent's setup before using its live route")
+            })?;
+    }
 
     // 2. Extract and strip <CCR-SUBAGENT-MODEL> / <UR-SUBAGENT-MODEL> tags BEFORE routing
     let extracted_subagent = if config.scenarios.subagent_tag_enabled {
@@ -308,11 +326,15 @@ async fn execute_single_mode(
                     );
 
                     drop(inflight_guard);
-                    return Ok(build_json_inference_response(
-                        &ctx,
-                        &candidate,
-                        &client_json,
-                    ));
+                    let mut response =
+                        build_json_inference_response(&ctx, &candidate, &client_json);
+                    if let Some(model) = outcome
+                        .mel_model
+                        .and_then(|m| HeaderValue::from_str(&m).ok())
+                    {
+                        response.headers_mut().insert("x-ur-mel-model", model);
+                    }
+                    return Ok(response);
                 }
                 Err((err, egress_fmt)) => {
                     last_egress_format = egress_fmt;
@@ -694,6 +716,7 @@ async fn execute_candidate_non_streaming(
     let mut attempt_req = base_canonical.clone();
     attempt_req.model = candidate.model.clone();
     attempt_req.stream = false;
+    apply_account_effort(&ctx.state, &account.id, &mut attempt_req);
     if let Some(dir) = &candidate.thinking {
         attempt_req.thinking = Some(dir.to_thinking_config());
     }
@@ -702,8 +725,27 @@ async fn execute_candidate_non_streaming(
 
     let outbound_body =
         emit_outbound(egress_format, &attempt_req, &spec.id).map_err(|e| (e, egress_format))?;
-    let resolved_http = resolve_upstream_request(&spec, &account, &candidate.model, false)
-        .map_err(|e| (e, egress_format))?;
+    let outbound_body = if spec.id == "mel" {
+        crate::mel::request(
+            outbound_body,
+            &ctx.state.storage,
+            &ctx.decision.trace.request_id,
+            attempt_req
+                .thinking
+                .as_ref()
+                .and_then(|t| t.effort.as_deref()),
+        )
+        .map_err(|e| (e, egress_format))?
+    } else {
+        outbound_body
+    };
+    let resolved_http = resolve_upstream_request(
+        &spec,
+        &account,
+        &candidate.model,
+        egress_format == WireFormat::Codex,
+    )
+    .map_err(|e| (e, egress_format))?;
 
     let prev_circuit: CircuitState = ctx
         .state
@@ -795,7 +837,28 @@ async fn execute_candidate_non_streaming(
         return Err((err, egress_format));
     }
 
-    let upstream_json: Value = serde_json::from_str(&body_text).map_err(|e| {
+    // Codex streams even when the downstream caller expects a single JSON response.
+    let decoded = if spec.id == "mel" {
+        crate::mel::collect(&body_text)
+    } else if egress_format == WireFormat::Codex && !body_text.trim_start().starts_with('{') {
+        body_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+            .find_map(|mut event| match event["type"].as_str()? {
+                "response.completed" | "response.incomplete" if event["response"].is_object() => {
+                    Some(Ok(event["response"].take()))
+                }
+                "error" | "response.failed" => {
+                    Some(Err("Codex reported a failed response".to_owned()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| Err("Codex stream ended before completion".to_owned()))
+    } else {
+        serde_json::from_str(&body_text).map_err(|e| e.to_string())
+    };
+    let upstream_json: Value = decoded.map_err(|e| {
         let msg = format!("invalid JSON from upstream provider '{}': {e}", spec.id);
         record_failure_and_emit_circuit(
             &ctx.state,
@@ -848,6 +911,11 @@ async fn execute_candidate_non_streaming(
     });
 
     Ok(NonStreamingOutcome {
+        mel_model: if spec.id == "mel" {
+            upstream_json["model"].as_str().map(str::to_owned)
+        } else {
+            None
+        },
         response: canonical_resp,
         egress_format,
         resolved_account_id,
@@ -901,6 +969,7 @@ async fn try_candidate_streaming(
     let mut attempt_req = base_canonical.clone();
     attempt_req.model = candidate.model.clone();
     attempt_req.stream = true;
+    apply_account_effort(&ctx.state, &account.id, &mut attempt_req);
     if let Some(dir) = &candidate.thinking {
         attempt_req.thinking = Some(dir.to_thinking_config());
     }
@@ -908,6 +977,19 @@ async fn try_candidate_streaming(
     apply_target_bridges(&ctx.state, &ctx.config, &mut attempt_req, egress_format);
 
     let outbound_body = emit_outbound(egress_format, &attempt_req, &spec.id)?;
+    let outbound_body = if spec.id == "mel" {
+        crate::mel::request(
+            outbound_body,
+            &ctx.state.storage,
+            &ctx.decision.trace.request_id,
+            attempt_req
+                .thinking
+                .as_ref()
+                .and_then(|t| t.effort.as_deref()),
+        )?
+    } else {
+        outbound_body
+    };
     let resolved_http = resolve_upstream_request(&spec, &account, &candidate.model, true)?;
 
     let prev_circuit: CircuitState = ctx
@@ -1011,9 +1093,11 @@ async fn try_candidate_streaming(
     // before committing HTTP 200 SSE headers to the client.
     let mut translator =
         SseStreamTranslator::new(egress_format, ctx.ingress_format, &ctx.requested_model);
-    let mut byte_stream: std::pin::Pin<
-        Box<dyn futures::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>,
-    > = Box::pin(resp.bytes_stream());
+    let mut byte_stream: UpstreamByteStream = if spec.id == "mel" {
+        Box::pin(crate::mel::stream(resp.bytes_stream()))
+    } else {
+        Box::pin(resp.bytes_stream())
+    };
     let mut initial_frames: Vec<Bytes> = Vec::new();
     let mut pii_pending_text = String::new();
     let mut pii_pending_thinking = String::new();
@@ -1658,6 +1742,15 @@ async fn maybe_refresh_oauth(
                 "proactive OAuth refresh failed; proceeding with existing credential"
             );
         }
+    }
+}
+
+fn apply_account_effort(state: &GatewayState, id: &str, request: &mut CanonicalRequest) {
+    if request.thinking.is_none()
+        && let Ok(Some(raw)) = state.storage.kv_get(&format!("reasoning.account.{id}"))
+        && let Ok(level) = raw.parse::<ur_core::ThinkingLevel>()
+    {
+        request.thinking = Some(level.into_directive(raw).to_thinking_config());
     }
 }
 

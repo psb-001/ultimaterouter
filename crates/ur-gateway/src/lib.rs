@@ -21,6 +21,8 @@ pub mod executor;
 pub mod inference;
 pub mod management;
 pub mod mcp_a2a;
+mod mel;
+pub mod oauth;
 pub mod router;
 pub mod state;
 

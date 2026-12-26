@@ -969,18 +969,25 @@ fn patch_pi_json(
 ) -> UrResult<String> {
     let mut root = parse_json_object(existing, "~/.pi/agent/models.json")?;
     let providers = ensure_object_field(&mut root, "providers");
+    let mut models = vec![json!({"id": model, "name": model})];
+    // Pi RPC selects exact IDs. Keep the pinned launch ID and the unsuffixed
+    // ID that an existing T3 session may still have selected.
+    if let Some((base, suffix)) = model.strip_suffix(')').and_then(|v| v.rsplit_once('('))
+        && !base.is_empty()
+        && let Ok(level) = suffix.parse::<ur_core::ThinkingLevel>()
+        && let Some(effort) = level.effort_str()
+    {
+        models.push(json!({"id":base,"name":base,"reasoning":true,
+            "thinkingLevelMap":{"minimal":null,"xhigh":"xhigh","max":"max"},
+            "samplingParams":{"reasoning_effort":effort}}));
+    }
     providers.insert(
         "ultimate-router".into(),
         json!({
             "baseUrl": endpoints.openai,
             "apiKey": endpoints.api_key,
             "api": "openai-completions",
-            "models": [
-                {
-                    "id": model,
-                    "name": model,
-                }
-            ]
+            "models": models
         }),
     );
     format_json_pretty(root)

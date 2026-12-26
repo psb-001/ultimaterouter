@@ -478,7 +478,25 @@ pub fn emit_outbound(
 ) -> UrResult<Value> {
     match format {
         WireFormat::AnthropicMessages => emit_anthropic_messages(req),
-        WireFormat::OpenAiResponses | WireFormat::Codex => emit_openai_responses(req),
+        WireFormat::Codex => {
+            let mut payload = emit_openai_responses(req)?;
+            payload["store"] = json!(false);
+            payload["stream"] = json!(true);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("instructions").or_insert(json!(""));
+                for key in ["temperature", "top_p", "max_output_tokens"] {
+                    obj.remove(key);
+                }
+            }
+            if let Some(thinking) = req.thinking.as_ref().filter(|t| t.enabled)
+                && let Some(level @ ("max" | "ultra")) = thinking.effort.as_deref()
+                && let Some(reasoning) = payload.get_mut("reasoning").and_then(Value::as_object_mut)
+            {
+                reasoning.insert("effort".into(), json!(level));
+            }
+            Ok(payload)
+        }
+        WireFormat::OpenAiResponses => emit_openai_responses(req),
         WireFormat::Gemini
         | WireFormat::GeminiCli
         | WireFormat::Vertex

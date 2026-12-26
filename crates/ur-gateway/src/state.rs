@@ -286,8 +286,12 @@ impl GatewayState {
             };
         };
         let mut result = test_provider_connection(&self.http_client, &spec, account).await;
-        let authoritative_empty =
-            result.ok && spec.id == "opencode" && account.base_url_override.is_none();
+        let authoritative_empty = result.ok
+            && spec.id == "opencode"
+            && account
+                .base_url_override
+                .as_deref()
+                .is_none_or(|url| url.trim().is_empty());
         if (!result.discovered_models.is_empty() || authoritative_empty)
             && self.discovered_models(account).as_ref() != Some(&result.discovered_models)
             && self

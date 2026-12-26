@@ -16,7 +16,8 @@ mod bridge;
 mod components;
 #[cfg(target_os = "macos")]
 mod menu_bar;
-mod oauth;
+mod model_probe;
+use ur_gateway::oauth;
 mod state;
 mod theme;
 mod views;

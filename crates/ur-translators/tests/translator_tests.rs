@@ -383,6 +383,14 @@ fn unified_thinking_emitter_all_17_formats_and_provider_quirks() {
         ..Default::default()
     };
 
+    for level in ["max", "ultra"] {
+        let mut codex = base_req.clone();
+        codex.model = "gpt-6.2-astra".into();
+        codex.thinking.as_mut().unwrap().effort = Some(level.into());
+        let body = emit_outbound(WireFormat::Codex, &codex, "codex").unwrap();
+        assert_eq!(body["reasoning"]["effort"], level);
+    }
+
     let ds = emit_outbound(WireFormat::OpenAiChat, &base_req, "deepseek").unwrap();
     assert_eq!(ds["thinking"]["type"], "enabled");
 

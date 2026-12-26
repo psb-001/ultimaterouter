@@ -722,7 +722,12 @@ fn mount_combo_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<El>
     body = body
         .child(name_field)
         .child(strategy_field)
-        .child(targets_field);
+        .child(targets_field)
+        .child(crate::components::target_effort(k,t,"combo-effort",&s.combo_modal.targets_edit.text,|st| {
+            let targets = normalize_targets_text(&st.combo_modal.targets_edit.text);
+            st.combo_modal.targets_edit.replace_text(targets);
+            &mut st.combo_modal.targets_edit
+        }));
 
     if selected_strategy == ComboStrategy::Fusion {
         let judge_field = Field::new()
@@ -739,7 +744,7 @@ fn mount_combo_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<El>
             )
             .build(k)
             .key("combo-modal-judge-field");
-        body = body.child(judge_field);
+        body = body.child(judge_field).child(crate::components::target_effort(k,t,"judge-effort",&s.combo_modal.judge_edit.text,|st| &mut st.combo_modal.judge_edit));
     }
 
     let sticky_field = Field::new()

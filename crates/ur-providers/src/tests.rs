@@ -72,15 +72,16 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 #[test]
 fn global_catalog_deserializes_all_574_providers_and_thousands_of_models() {
     let reg = ProviderRegistry::global();
-    assert_eq!(reg.len(), 574);
-    assert_eq!(reg.all().len(), 574);
+    assert_eq!(reg.len(), 575);
+    assert_eq!(reg.all().len(), 575);
     assert!(!reg.is_empty());
 
     let models = reg.all_models();
     assert!(models.len() >= 5_500);
 
     let oauths = reg.oauth_providers();
-    assert_eq!(oauths.len(), 41);
+    assert_eq!(oauths.len(), 42);
+    assert!(oauths.iter().any(|p| p.id == "mel"));
 
     // Every provider must have a non-empty canonical ID and name.
     for spec in reg.all() {
@@ -210,7 +211,7 @@ fn search_relevance_category_counts_and_model_lookup() {
     // Category counts must sum to exact 574
     let counts = reg.category_counts();
     let total: usize = counts.values().sum();
-    assert_eq!(total, 574);
+    assert_eq!(total, 575);
     assert_eq!(
         counts.get(&ProviderCategory::Local).copied(),
         Some(local_providers.len())
@@ -234,7 +235,7 @@ fn search_relevance_category_counts_and_model_lookup() {
 #[test]
 fn dynamic_registry_custom_openai_and_anthropic_nodes() {
     let dyn_reg = DynamicProviderRegistry::new();
-    assert_eq!(dyn_reg.all().len(), 574);
+    assert_eq!(dyn_reg.all().len(), 575);
 
     // Register custom OpenAI Chat compatible node with default Bearer auth
     let node1 = dyn_reg.register_custom_openai_compatible(
@@ -323,7 +324,7 @@ fn dynamic_registry_custom_openai_and_anthropic_nodes() {
     );
 
     // Query APIs include custom nodes
-    assert_eq!(dyn_reg.all().len(), 574 + 4);
+    assert_eq!(dyn_reg.all().len(), 575 + 4);
     assert_eq!(dyn_reg.by_category(ProviderCategory::Custom).len(), 4);
     assert_eq!(
         dyn_reg
@@ -385,7 +386,7 @@ fn pkce_s256_matches_rfc_7636_appendix_b_vector() {
 fn build_pkce_authorize_url_for_claude_codex_github_and_antigravity() {
     let reg = ProviderRegistry::global();
 
-    for provider_id in ["claude", "codex", "github", "antigravity"] {
+    for provider_id in ["claude", "codex", "chatgpt", "github", "antigravity"] {
         let spec = reg.get(provider_id).unwrap();
         let redirect = default_redirect_uri(spec);
         let pkce = build_pkce_authorize_url(spec, &redirect)
@@ -441,8 +442,21 @@ fn build_pkce_authorize_url_for_claude_codex_github_and_antigravity() {
             Some(expected_scope.as_str())
         );
 
-        if provider_id == "codex" {
+        if matches!(provider_id, "codex" | "chatgpt") {
             assert_eq!(redirect, "http://127.0.0.1:1455/auth/callback");
+            assert_eq!(params["originator"], "ultimate_router");
+            assert_eq!(
+                params["client_id"],
+                reg.get("codex")
+                    .unwrap()
+                    .oauth
+                    .as_ref()
+                    .unwrap()
+                    .client_id
+                    .as_deref()
+                    .unwrap()
+            );
+            assert_eq!(params["codex_cli_simplified_flow"], "true");
         }
         if provider_id == "antigravity" {
             assert_eq!(
@@ -466,6 +480,80 @@ fn build_pkce_authorize_url_for_claude_codex_github_and_antigravity() {
         build_pkce_authorize_url(claude, "   "),
         Err(UrError::Validation(_))
     ));
+}
+
+#[tokio::test]
+async fn mel_device_login_keeps_device_token_out_of_browser() {
+    let mut spec = ProviderRegistry::global().get("mel").unwrap().clone();
+    assert_eq!(
+        crate::OAuthLoginFlow::for_provider(&spec),
+        Some(crate::OAuthLoginFlow::DeviceCode)
+    );
+    let base = spawn_mock_http_server(|n, req| {
+        let reply = if n == 0 {
+            assert!(req.starts_with("POST /start "));
+            r#"{"activate_url":"https://openmel.dev/activate","user_code":"TEST","device_token":"private-fixture","expires_in":600,"interval":2}"#
+        } else {
+            assert!(req.starts_with("POST /poll ") && req.contains(r#""device_token":"private-fixture""#));
+            match n {
+                1 => r#"{"status":"pending"}"#,
+                2 => r#"{"status":"approved","token":"session-fixture"}"#,
+                _ => r#"{"status":"expired"}"#,
+            }
+        };
+        (200,"application/json",reply.into())
+    }).await;
+    let oauth = spec.oauth.as_mut().unwrap();
+    oauth.device_url = Some(format!("{base}/start"));
+    oauth.token_url = Some(format!("{base}/poll"));
+    let client = reqwest::Client::new();
+    let d = start_device_code_flow(&client, &spec).await.unwrap();
+    assert_eq!(d.user_code, "TEST");
+    assert!(!d.verification_uri.contains(&d.device_code));
+    let poll = || poll_device_code_once(&client, &spec, &d.device_code);
+    assert_eq!(poll().await.unwrap(), DeviceCodePollStatus::Pending);
+    assert!(
+        matches!(poll().await.unwrap(),DeviceCodePollStatus::Authorized(t) if t.access_token == "session-fixture")
+    );
+    assert!(poll().await.is_err());
+}
+
+#[tokio::test]
+async fn kilo_device_approval_and_terminal_states() {
+    for id in ["kilocode", "megabrain"] {
+        let mut spec = ProviderRegistry::global().get(id).unwrap().clone();
+        assert_eq!(
+            crate::OAuthLoginFlow::for_provider(&spec),
+            Some(crate::OAuthLoginFlow::DeviceCode)
+        );
+        let base = spawn_mock_http_server(|i, request| {
+            if i == 0 {
+                assert!(request.starts_with("POST /codes "));
+                return (200, "application/json", r#"{"code":"ABC-123","verificationUrl":"https://example.org/login","expiresIn":90}"#.into());
+            }
+            assert!(request.starts_with("GET /codes/ABC-123 "));
+            match i {
+                1 => (202, "application/json", String::new()),
+                2 => (200, "application/json", r#"{"status":"approved","token":"fixture"}"#.into()),
+                3 => (403, "application/json", String::new()),
+                _ => (410, "application/json", String::new()),
+            }
+        }).await;
+        let oauth = spec.oauth.as_mut().unwrap();
+        oauth.device_url = Some(format!("{base}/codes"));
+        oauth.token_url = oauth.device_url.clone();
+        let client = reqwest::Client::new();
+        let device = start_device_code_flow(&client, &spec).await.unwrap();
+        assert_eq!(device.expires_in, 90);
+        let poll = || poll_device_code_once(&client, &spec, &device.device_code);
+        assert_eq!(poll().await.unwrap(), DeviceCodePollStatus::Pending);
+        assert!(
+            matches!(poll().await.unwrap(), DeviceCodePollStatus::Authorized(t) if t.access_token == "fixture")
+        );
+        for reason in ["denied", "expired"] {
+            assert!(poll().await.unwrap_err().to_string().contains(reason));
+        }
+    }
 }
 
 #[test]
@@ -559,6 +647,52 @@ fn tencent_config_returns_routable_models_not_display_names_or_media() {
     assert_eq!(
         tencent_config_models(r#"{"models":[{"model":"chat-v2","name":"Chat V2"}]}"#),
         ["chat-v2"]
+    );
+}
+
+#[tokio::test]
+async fn codex_probes_use_subscription_account_and_client_version() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let claims = URL_SAFE_NO_PAD
+        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account-123"}}"#);
+    let mut spec = ProviderRegistry::global().get("codex").unwrap().clone();
+    let base = spawn_mock_http_server(|_, request| {
+        assert!(request.starts_with("GET /models?client_version="));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("chatgpt-account-id: account-123")
+        );
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer fixture")
+        );
+        assert!(!request.contains("Windows 10.0.26200"));
+        (
+            200,
+            "application/json",
+            r#"{"models":[{"slug":"gpt-live"}]}"#.into(),
+        )
+    })
+    .await;
+    spec.models_url = Some(format!("{base}/models"));
+    let mut account = ProviderAccountConfig {
+        provider_id: "codex".into(),
+        ..Default::default()
+    };
+    let token = serde_json::from_value(
+        serde_json::json!({"access_token":"fixture", "id_token":format!("x.{claims}.y")}),
+    )
+    .unwrap();
+    apply_token_to_account(&mut account, &token);
+    let result = test_provider_connection(&reqwest::Client::new(), &spec, &account).await;
+    assert_eq!(result.discovered_models, ["gpt-live"]);
+    let req = resolve_upstream_request(&spec, &account, "gpt-live", true).unwrap();
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("ChatGPT-Account-Id") && v == "account-123")
     );
 }
 
@@ -974,6 +1108,21 @@ async fn test_provider_connection_discovers_models_and_handles_errors() {
     assert!(ok_res.ok, "expected ok: {}", ok_res.message);
     assert_eq!(ok_res.status_code, Some(200));
     assert_eq!(ok_res.discovered_models, vec!["gpt-4o", "o3-mini"]);
+
+    assert!(ok_res.message.contains("Inference not tested"));
+    let error_base = spawn_mock_http_server(|_, _| {
+        (
+            200,
+            "application/json",
+            r#"{"error":{"message":"denied"}}"#.into(),
+        )
+    })
+    .await;
+    let denied = ProviderAccountConfig {
+        base_url_override: Some(format!("{error_base}/v1")),
+        ..good_acct.clone()
+    };
+    assert!(!test_provider_connection(&client, openai, &denied).await.ok);
 
     // OpenAI 401 failure
     let bad_acct = ProviderAccountConfig {

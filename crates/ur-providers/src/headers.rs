@@ -77,6 +77,16 @@ pub fn resolve_upstream_request(
         spec.auth_kind == AuthKind::ApiKey && spec.auth_header.is_none(),
     )?;
 
+    let url = if spec.id == "mel" {
+        format!(
+            "{}/v1/agent/stream",
+            url.trim_end_matches('/')
+                .trim_end_matches("/v1/agent/stream")
+                .trim_end_matches("/v1")
+        )
+    } else {
+        url
+    };
     let headers = build_request_headers(spec, account, wire_format, stream, false)?;
 
     Ok(ResolvedUpstreamRequest {
@@ -181,6 +191,33 @@ pub async fn test_provider_connection(
                     .into(),
         };
     }
+    if serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| {
+        v.get("error")
+            .is_some_and(|e| !e.is_null() && e != false && e != "")
+    }) {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms,
+            status_code: Some(status_code),
+            discovered_models: vec![],
+            message: "The model endpoint reported an error despite HTTP success.".into(),
+        };
+    }
+    if spec.id == "mel" {
+        let ok = serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["auth"] == true);
+        return ConnectionTestResult {
+            ok,
+            latency_ms,
+            status_code: Some(status_code),
+            discovered_models: vec![],
+            message: if ok {
+                "Mel session verified. Use auto or enter a Mel model ID. Inference not tested."
+            } else {
+                "Mel session not authenticated. Use a relay session token."
+            }
+            .into(),
+        };
+    }
     let opencode_catalog =
         spec.id == "opencode" && non_empty(account.base_url_override.as_deref()).is_none();
     let discovered_models = if opencode_catalog {
@@ -194,7 +231,7 @@ pub async fn test_provider_connection(
             };
         };
         models
-    } else if account.base_url_override.is_none()
+    } else if non_empty(account.base_url_override.as_deref()).is_none()
         && matches!(spec.id.as_str(), "workbuddy" | "codebuddy-cn")
     {
         tencent_config_models(&body)
@@ -207,10 +244,21 @@ pub async fn test_provider_connection(
             discovered_models.len()
         )
     } else if discovered_models.is_empty() {
-        format!("Connected successfully (HTTP {status_code})")
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms,
+            status_code: Some(status_code),
+            discovered_models,
+            message: "No models found. Inference not tested.".into(),
+        };
+    } else if spec.id == "workbuddy" {
+        format!(
+            "Found {} models. Inference not tested. WorkBuddy may require its official client.",
+            discovered_models.len()
+        )
     } else {
         format!(
-            "Connected successfully (discovered {} models)",
+            "Found {} models. Inference not tested.",
             discovered_models.len()
         )
     };
@@ -386,7 +434,18 @@ fn resolve_probe_url(
     wire_format: WireFormat,
 ) -> UrResult<String> {
     let raw_url = if let Some(override_base) = non_empty(account.base_url_override.as_deref()) {
-        derive_models_url(override_base, wire_format).unwrap_or_else(|| override_base.to_string())
+        if spec.id == "mel" {
+            format!(
+                "{}/v1/me",
+                override_base
+                    .trim_end_matches('/')
+                    .trim_end_matches("/v1/agent/stream")
+                    .trim_end_matches("/v1")
+            )
+        } else {
+            derive_models_url(override_base, wire_format)
+                .unwrap_or_else(|| override_base.to_string())
+        }
     } else if let Some(models_url) = non_empty(spec.models_url.as_deref()) {
         models_url.to_string()
     } else {
@@ -408,6 +467,14 @@ fn resolve_probe_url(
         )));
     }
 
+    if matches!(spec.id.as_str(), "codex" | "chatgpt")
+        && !has_query_param(&parsed, "client_version")
+        && let Some(version) = spec.extra_headers.get("version")
+    {
+        parsed
+            .query_pairs_mut()
+            .append_pair("client_version", version);
+    }
     if wire_format == WireFormat::Gemini
         && matches!(spec.auth_kind, AuthKind::ApiKey | AuthKind::CustomHeader)
         && let Some(key) = non_empty(account.api_key.as_deref())
@@ -443,11 +510,44 @@ fn build_request_headers(
         insert_header(&mut headers, "anthropic-version", "2023-06-01");
     }
 
+    if spec.id == "mel" {
+        if account
+            .api_key
+            .as_deref()
+            .is_some_and(|key| key.trim().starts_with("melk_"))
+        {
+            return Err(UrError::auth(
+                "Mel requires a relay session token, not a melk_ task key",
+            ));
+        }
+        if !is_get_probe {
+            insert_header(&mut headers, "Accept", "application/x-ndjson");
+        }
+    }
     // 2. Provider catalog extra headers
     for (k, v) in &spec.extra_headers {
         insert_header(&mut headers, k, v);
     }
 
+    if matches!(spec.id.as_str(), "codex" | "chatgpt") {
+        insert_header(
+            &mut headers,
+            "User-Agent",
+            format!(
+                "ultimate-router/{} ({}; {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
+        if let Some(id) = account
+            .oauth_access_token
+            .as_deref()
+            .and_then(crate::auth::codex_account_hint)
+        {
+            insert_header(&mut headers, "ChatGPT-Account-Id", id);
+        }
+    }
     // 3. Authentication header
     attach_auth_header(&mut headers, spec, account)?;
 

@@ -84,6 +84,29 @@ async fn start_mock_upstream() -> RunningMockUpstream {
         .route("/v1/chat/completions", post(mock_openai_chat))
         .route("/v1/messages", post(mock_anthropic_messages))
         .route("/v1/models", get(mock_models_list))
+        .route("/v1/me", get(|| async { axum::Json(json!({"auth":true})) }))
+        .route("/v1/agent/stream", post(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer test-session");
+            assert_eq!(headers["accept"], "application/x-ndjson");
+            assert!(matches!(body["model"].as_str(), Some("auto" | "fixture-model" | "gpt-6.2-sol")));
+            if body["model"] == "gpt-6.2-sol" { assert_eq!(body["reasoning"], "xhigh"); }
+            else { assert_eq!(body["reasoning"], "medium"); }
+            if body["model"] == "auto" { assert_eq!(body["bias"], "genius"); }
+            assert_eq!(body["messages"][0]["content"], "hello");
+            assert_eq!(body["tools"][0]["name"], "sample");
+            assert_eq!(body["autonomous"], false);
+            ([("content-type", "application/x-ndjson")], "{\"event\":\"meta\",\"model\":\"fixture-model\"}\n{\"event\":\"token\",\"text\":\"Mel reply\"}\n{\"event\":\"done\",\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n")
+        }))
+        .route("/codex/responses", post(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(headers["accept"], "text/event-stream");
+            assert_eq!(headers["authorization"], "Bearer fixture");
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["store"], false);
+            assert!(body["instructions"].is_string());
+            assert!(body.get("max_output_tokens").is_none());
+            let event = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}});
+            ([("content-type", "text/event-stream")], format!("event: response.completed\ndata: {event}\n\n"))
+        }))
         .route("/fail/v1/chat/completions", post(mock_fail_500))
         .route("/healthy/v1/chat/completions", post(mock_healthy_secondary))
         .route("/panel-a/v1/chat/completions", post(mock_panel_a))
@@ -469,6 +492,88 @@ async fn spawn_gateway(config: UltimateConfig) -> (RunningServer, GatewayState, 
         .expect("start gateway server on ephemeral port");
     let base_url = format!("http://{}", server.addr);
     (server, state, base_url)
+}
+
+#[tokio::test]
+async fn mel_auto_and_pinned_model_support_streaming_and_json() {
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    cfg.providers.push(make_account(
+        "mel-test",
+        "mel",
+        &upstream.base_url(),
+        WireFormat::CustomJson,
+        "test-session",
+        vec![],
+    ));
+    let (server, state, url) = spawn_gateway(cfg).await;
+    let probe = state
+        .refresh_provider_models(&state.current_config().providers[0])
+        .await;
+    assert!(probe.ok, "{}", probe.message);
+    state.storage.kv_set("reasoning.account.mel-test", "medium").unwrap();
+    for (model, stream) in [("mel/auto-genius", false), ("mel/fixture-model", true), ("mel/gpt-6.2-sol(xhigh)", false)] {
+        let response = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"sample","parameters":{"type":"object"}}}]})).send().await.unwrap();
+        let text = response.text().await.unwrap();
+        assert!(text.contains("Mel reply"), "{text}");
+        assert_eq!(text.contains("[DONE]"), stream);
+    }
+    server.stop().await.unwrap();
+    upstream.stop();
+}
+
+#[tokio::test]
+async fn live_agent_switches_upstream_without_restarting() {
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    cfg.providers.push(make_account(
+        "openai-test",
+        "openai",
+        &format!("{}/v1", upstream.base_url()),
+        WireFormat::OpenAiChat,
+        "fixture",
+        vec![],
+    ));
+    let (server, state, url) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+    for model in ["first-model", "second-model"] {
+        state
+            .storage
+            .kv_set("desktop.agent-target.pi", &format!("openai/{model}"))
+            .unwrap();
+        let r = client
+            .post(format!("{url}/v1/chat/completions"))
+            .json(&json!({"model":"ur-live-pi","messages":[{"role":"user","content":"hello"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["x-ur-model"], model);
+        assert!(r.text().await.unwrap().contains(model));
+    }
+    server.stop().await.unwrap();
+    upstream.stop();
+}
+
+#[tokio::test]
+async fn codex_stream_is_collected_for_nonstreaming_chat() {
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    let mut account = make_account(
+        "test-codex",
+        "codex",
+        &format!("{}/codex", upstream.base_url()),
+        WireFormat::Codex,
+        "unused",
+        vec!["gpt-5.4"],
+    );
+    account.oauth_access_token = Some("fixture".into());
+    cfg.providers.push(account);
+    let (server, _, url) = spawn_gateway(cfg).await;
+    let response = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":"codex/gpt-5.4", "messages":[{"role":"user","content":"hello"}], "max_tokens":32})).send().await.unwrap();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "OK", "{body}");
+    server.stop().await.unwrap();
+    upstream.stop();
 }
 
 // ── Test 1: Anthropic Messages -> OpenAI Chat Upstream (Non-Streaming & SSE) ──

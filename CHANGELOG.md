@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+- Add Mel Relay device sign-in, a searchable model catalog, automatic routing modes, streaming and tool calls.
+- Add connection and model reasoning controls, context readouts, and opt-in single and batch inference tests. Tests can spend provider credits.
+- Save exact model names by default, with optional live routes for Pi, OpenCode, Codex and Claude Code. Preserve Pi's plain model ID when effort is pinned.
+- Update ChatGPT and Codex sign-in, account headers and response handling. Add Kilo Code and MegaBrain device approval.
+- Align desktop, menu bar and web console branding.
+
 ## [1.0.1] - 2026-12-25
 
 Patch release focused on desktop sign-in, saved agent setups, and accurate installation detection.
@@ -81,6 +89,7 @@ Initial flagship release of **Ultimate Router** — a pure native Rust (Edition 
 - **Cloudflare Kumo + Emil Kowalski Design & Motion System**: 7-tier luminance surfaces in Light and Dark modes, Cobalt/Orange split brand identity, strict 400/500/600 weight discipline with tabular numerals, concentric `LayerCard` geometry, critically damped springs, and reduced-motion support.
 - **Deterministic Headless Verification**: 11 demo-seeded studio scenes (`overview`, `providers`, `routing`, `combos`, `agents`, `fusion`, `logs`, `usage`, `keys`, `settings`, `palette`) verifiable via Rune's `--tree`, `--snap`, `--crop`, `--script`, and `--tree-at` with `strict_keys(true)`.
 
-[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/psb-001/ultimaterouter/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/psb-001/ultimaterouter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/psb-001/ultimaterouter/releases/tag/v1.0.0

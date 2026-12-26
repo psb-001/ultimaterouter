@@ -690,7 +690,11 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
                 k,
                 t,
                 "provider-modal-oauth-btn",
-                if flow == OAuthLoginFlow::DeviceCode {
+                if modal.provider_id == "mel" {
+                    "Sign in with Mel"
+                } else if matches!(modal.provider_id.as_str(), "chatgpt" | "codex") {
+                    "Sign in with ChatGPT"
+                } else if flow == OAuthLoginFlow::DeviceCode {
                     "Sign in with a device code"
                 } else {
                     "Sign in with browser"
@@ -706,7 +710,11 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
         body = body.child(panel);
     } else if spec.is_some_and(|sp| sp.oauth.is_some()) {
         body = body.child(
-            text("Browser sign-in requires a compatible provider configuration.")
+            text(if modal.provider_id == "gitlab-duo" {
+                "GitLab OAuth: register a public app with http://127.0.0.1:8085/callback, set UR_GITLAB_OAUTH_CLIENT_ID and restart."
+            } else {
+                "OAuth unavailable: this provider needs a dedicated sign-in integration."
+            })
                 .font(ty::SECONDARY)
                 .color(t.text_subtle)
                 .wrap(),
@@ -729,13 +737,14 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
         .key("provider-modal-label-field");
 
     let key_placeholder = match spec.map(|sp| sp.auth_kind) {
+        _ if modal.provider_id == "mel" => "Optional — use Sign in with Mel above",
         Some(AuthKind::NoAuth) => "Optional for local runtimes",
         Some(AuthKind::WebCookie) => "Paste session cookie or token…",
         _ => "Enter API key",
     };
 
     let api_key_field = Field::new()
-        .label("API Key / Credential")
+        .label(if modal.provider_id == "mel" { "Mel session token · requests may spend credits" } else { "API Key / Credential" })
         .control(
             TextInput::new(&modal.api_key_edit)
                 .label("API Key")
@@ -778,7 +787,8 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
         .build(k)
         .key("provider-modal-models-field");
 
-    body = body.child(api_key_field);
+    let effort = modal.effort.as_deref().or_else(|| existing_acct.and_then(|a| s.account_efforts.get(&a.id).map(String::as_str))).unwrap_or("default");
+    body = body.child(api_key_field).child(crate::components::effort_control(k,t,"connection-effort",effort,|st,level| st.add_provider_modal.effort = Some(level.into())));
     if modal.provider_id != "custom-openai" {
         body = body.child(row().child(kumo_ghost_button(
             k,

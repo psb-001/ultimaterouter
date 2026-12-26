@@ -125,6 +125,15 @@ impl ConfiguredModelProvider {
     }
 }
 
+pub fn mel_models() -> &'static IndexMap<String, (String, String, u64)> {
+    static MODELS: std::sync::LazyLock<IndexMap<String, (String, String, u64)>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../data/mel-models.json"))
+                .expect("valid Mel catalog")
+        });
+    &MODELS
+}
+
 pub fn configured_model_providers(
     accounts: &[ProviderAccountConfig],
     mut live_models: impl FnMut(&ProviderAccountConfig) -> Option<Vec<String>>,
@@ -205,8 +214,30 @@ impl ProviderRegistry {
     /// Returns a reference to the lazily-initialized global static catalog of all built-in providers.
     pub fn global() -> &'static ProviderRegistry {
         GLOBAL_REGISTRY.get_or_init(|| {
-            let specs: Vec<ProviderSpec> = serde_json::from_str(PROVIDERS_CATALOG_JSON)
+            let mut specs: Vec<ProviderSpec> = serde_json::from_str(PROVIDERS_CATALOG_JSON)
                 .expect("embedded providers_catalog.json must deserialize cleanly");
+            // GitLab PKCE requires a public application registered by the operator.
+            if let Some(oauth) = specs
+                .iter_mut()
+                .find(|s| s.id == "gitlab-duo")
+                .and_then(|s| s.oauth.as_mut())
+                && let Ok(id) = std::env::var("UR_GITLAB_OAUTH_CLIENT_ID")
+                && !id.trim().is_empty()
+            {
+                oauth.client_id = Some(id.trim().to_owned());
+            }
+            if let Some(mel) = specs.iter_mut().find(|s| s.id == "mel") {
+                mel.default_models.extend(
+                    [
+                        "auto-balanced",
+                        "auto-cost-efficient",
+                        "auto-genius",
+                        "auto-open-weights",
+                    ]
+                    .map(String::from),
+                );
+                mel.default_models.extend(mel_models().keys().cloned());
+            }
             Self::from_specs(specs)
         })
     }
@@ -232,6 +263,10 @@ impl ProviderRegistry {
             let mut seen_exact = HashSet::new();
             let mut seen_leaf = HashSet::new();
             for model in &spec.default_models {
+                // Never claim another vendor's unqualified model for a paid Mel route.
+                if spec.id == "mel" && model != "auto" {
+                    continue;
+                }
                 let m_lower = normalize_key(model);
                 if m_lower.is_empty() {
                     continue;

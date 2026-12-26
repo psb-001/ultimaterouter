@@ -2926,7 +2926,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ur-agents"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "ur-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "ur-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "ur-desktop"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "axum",
  "chrono",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "ur-gateway"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "ur-providers"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "ur-routing"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "parking_lot 0.13.0",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "ur-storage"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "ur-translators"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",

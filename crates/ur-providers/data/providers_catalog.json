@@ -3011,9 +3011,9 @@
     ],
     "category": "oauth",
     "auth_kind": "oauth-pkce",
-    "wire_format": "openai-responses",
-    "base_url": "https://api.openai.com/v1/responses",
-    "models_url": "https://api.openai.com/v1/models",
+    "wire_format": "codex",
+    "base_url": "https://chatgpt.com/backend-api/codex/responses",
+    "models_url": "https://chatgpt.com/backend-api/codex/models",
     "default_models": [
       "gpt-6.3-astra",
       "gpt-6.2-sol",
@@ -3037,22 +3037,22 @@
     ],
     "auth_header": "Authorization",
     "extra_headers": {
-      "user-agent": "9Router"
+      "originator": "ultimate_router",
+      "version": "0.177.4"
     },
     "oauth": {
-      "auth_url": "https://auth.openai.com/api/accounts/authorize",
-      "token_url": "https://auth.openai.com/api/accounts/oauth/token",
+      "auth_url": "https://auth.openai.com/oauth/authorize",
+      "token_url": "https://auth.openai.com/oauth/token",
       "device_url": null,
-      "client_id": "dynamic_agent_client",
+      "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
       "scopes": [
         "openid",
         "profile",
         "email",
-        "offline_access",
-        "resource.invoke",
-        "chatgpt.tokens.use.direct"
+        "offline_access"
       ],
-      "callback_port": 1456
+      "callback_port": 1455,
+      "callback_path": "/auth/callback"
     },
     "icon_slug": "openai",
     "website": "https://chatgpt.com",
@@ -4326,9 +4326,7 @@
     ],
     "auth_header": "Authorization",
     "extra_headers": {
-      "openai-beta": "responses_websockets=2026-02-06",
-      "originator": "codex_cli_rs",
-      "user-agent": "codex-cli/0.177.4 (Windows 10.0.26200; x64)",
+      "originator": "ultimate_router",
       "version": "0.177.4"
     },
     "oauth": {
@@ -13005,6 +13003,30 @@
     ],
     "free_tier": true,
     "description": "Create a MegaNova API key and use https://api.meganova.ai/v1. Tier 1 chat quotas reset at 00:00 UTC."
+  },
+  {
+    "id": "mel",
+    "name": "Mel Relay",
+    "aliases": ["openmel"],
+    "category": "oauth",
+    "auth_kind": "oauth-device-code",
+    "wire_format": "custom-json",
+    "base_url": "https://relay.openmel.dev/v1/agent/stream",
+    "models_url": "https://relay.openmel.dev/v1/me",
+    "default_models": ["auto"],
+    "capabilities": ["chat", "streaming", "tools"],
+    "auth_header": "Authorization",
+    "extra_headers": {},
+    "oauth": {
+      "device_url": "https://relay.openmel.dev/v1/device/start",
+      "token_url": "https://relay.openmel.dev/v1/device/poll",
+      "scopes": []
+    },
+    "icon_slug": "mel",
+    "website": "https://www.openmel.dev/docs/api",
+    "sources": ["openmel"],
+    "free_tier": false,
+    "description": "Sign in with Mel. Choose auto or enter a Mel catalog ID. Each request can spend credits."
   },
   {
     "id": "meldport",

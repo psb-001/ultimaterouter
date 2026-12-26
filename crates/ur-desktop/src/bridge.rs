@@ -68,6 +68,7 @@ struct GatewaySnapshot {
     saved_agent_targets: Option<HashMap<String, String>>,
     last_saved_agent_target: Option<String>,
     discovered_models: HashMap<String, Vec<String>>,
+    account_efforts: HashMap<String, String>,
     gateway_running: bool,
 }
 
@@ -587,6 +588,14 @@ async fn handle_command(
             });
         }
 
+        BackendCommand::SetAccountEffort(id, level) => {
+            let key = format!("reasoning.account.{id}");
+            let saved = if level == "default" { state.storage.kv_delete(&key).map(|_| ()) } else { state.storage.kv_set(&key, &level) };
+            handle.update(move |s, _| {
+                if saved.is_ok() { s.account_efforts.insert(id, level); }
+                else { s.push_toast("Could not save reasoning effort", None, StatusTone::Danger); }
+            });
+        }
         BackendCommand::UpsertAccount(account) => {
             let label = account.label.clone();
             let saved = save_provider_account(state, &account, *attached_external).await;
@@ -600,6 +609,9 @@ async fn handle_command(
                     .await;
                     handle.update(move |s, _| {
                         apply_snapshot_to_state(s, snap, false);
+                        if let Some(level) = s.add_provider_modal.effort.take() {
+                            s.send_cmd(BackendCommand::SetAccountEffort(account.id.clone(), level));
+                        }
                         s.add_provider_modal.close();
                         s.push_toast(format!("Saved {label}"), None, StatusTone::Success);
                     });
@@ -702,6 +714,28 @@ async fn handle_command(
             });
         }
 
+        BackendCommand::ProbeModels { targets, cancel } => {
+            let handle = handle.clone();
+            let url = format!("{}/v1/chat/completions", state.gateway_base_url());
+            let key = state.current_config().server.api_key;
+            tokio::spawn(async move {
+                let client = reqwest::Client::new();
+                let mut limited = 0;
+                let mut reason = "Finished";
+                for target in targets {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { reason = "Stopped"; break; }
+                    let result = crate::model_probe::probe(&client, &url, key.as_deref(), &target).await;
+                    limited = if result == "Rate limited" { limited + 1 } else { 0 };
+                    handle.update(move |s, _| {
+                        s.probe_results.insert(target, result);
+                        s.probe_done += 1;
+                        s.probe_ok += usize::from(result == "Passed");
+                    });
+                    if limited >= 3 || result == "Auth failed" { reason = "Stopped: check quota or sign-in"; break; }
+                }
+                handle.update(move |s, _| { s.probe_cancel = None; s.probe_status = reason; });
+            });
+        }
         BackendCommand::RefreshProviderModels(provider_id) => {
             let state = state.clone();
             let handle = handle.clone();
@@ -975,6 +1009,7 @@ async fn handle_command(
         }
 
         BackendCommand::SetupAgent {
+            live,
             agent_id,
             dry_run,
             model,
@@ -987,7 +1022,7 @@ async fn handle_command(
                         state.discovered_models(a)
                     })
                     .iter()
-                    .any(|choice| choice.id == provider && choice.target(model).is_some())
+                    .any(|choice| choice.id == provider && crate::views::agents::setup_target(choice, model).is_some())
                 })
             {
                 handle.update(move |s, _| {
@@ -1010,6 +1045,7 @@ async fn handle_command(
             let api_key_for_detect = api_key.clone();
             let result_id = agent_id.clone();
             let result_model = model.clone();
+            let model = if live { Some(format!("ur-live-{agent_id}")) } else { model };
 
             let res = tokio::task::spawn_blocking(move || {
                 let patch =
@@ -1022,7 +1058,10 @@ async fn handle_command(
             let saved_in_router = if !dry_run && matches!(&res, Ok((Ok(_), _))) {
                 result_model
                     .as_deref()
-                    .map(|model| save_agent_target(&state.storage, &result_id, model))
+                    .map(|model| {
+                        save_agent_target(&state.storage, &result_id, model)?;
+                        state.storage.kv_set(&format!("desktop.live-route.{result_id}"), if live { "on" } else { "off" })
+                    })
             } else {
                 None
             };
@@ -1046,8 +1085,8 @@ async fn handle_command(
                             s.saved_agent_targets.insert(result_id.clone(), model.to_string());
                             s.remember_saved_agent_model(model);
                         }
-                        let mut message = if result_id == "pi" {
-                            format!("Registered {} in {}. Use the launch command or select it with /model in Pi.", result_model.as_deref().unwrap_or("the model"), patch.target_path.display())
+                        let mut message = if live && result_model.is_some() {
+                            format!("Saved {}. Select ur-live-{result_id} once (reload if needed). Later saves apply on the next request.", result_model.as_deref().unwrap_or_default())
                         } else {
                             format!("Saved {} to {}. Start a new agent session to use it.", result_model.as_deref().unwrap_or("the configuration"), patch.target_path.display())
                         };
@@ -1505,6 +1544,9 @@ async fn handle_command(
                 if s.add_provider_modal.matches_oauth(attempt) {
                     match saved {
                         Ok(()) => {
+                            if let Some(level) = s.add_provider_modal.effort.take() {
+                                s.send_cmd(BackendCommand::SetAccountEffort(account.id.clone(), level));
+                            }
                             s.add_provider_modal.close();
                             s.push_toast(format!("Connected {name}"), None, StatusTone::Success);
                         }
@@ -1666,6 +1708,9 @@ async fn collect_snapshot(
     let mut status = state.status_snapshot();
     status.running = gateway_running;
 
+    let account_efforts = config.providers.iter().filter_map(|a| {
+        state.storage.kv_get(&format!("reasoning.account.{}", a.id)).ok().flatten().map(|level| (a.id.clone(), level))
+    }).collect();
     let discovered_models = config
         .providers
         .iter()
@@ -1690,6 +1735,7 @@ async fn collect_snapshot(
         saved_agent_targets,
         last_saved_agent_target,
         discovered_models,
+        account_efforts,
         gateway_running,
     }
 }
@@ -1698,6 +1744,7 @@ fn apply_snapshot_to_state(s: &mut AppState, snap: GatewaySnapshot, initial: boo
     s.gateway_running = snap.gateway_running;
     s.status = snap.status;
     s.discovered_models = snap.discovered_models;
+    s.account_efforts = snap.account_efforts;
     s.apply_gateway_config(snap.config, snap.revision);
     s.health = snap.health;
     if let Some(usage) = snap.usage {
@@ -1907,6 +1954,7 @@ mod tests {
             saved_agent_targets: Some(saved),
             last_saved_agent_target: Some("workbuddy/kimi-k3.2-flash".to_string()),
             discovered_models: HashMap::new(),
+            account_efforts: HashMap::new(),
             gateway_running: false,
         };
 

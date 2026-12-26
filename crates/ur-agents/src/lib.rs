@@ -367,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn pi_keeps_plain_rpc_id_when_effort_is_pinned() {
+        let home = TempHome::new("pi-effort");
+        let gateway = "http://127.0.0.1:3456";
+        let target = "mel/gpt-6.1-terra(xhigh)";
+        let patch = apply_agent_config_in_home("pi", gateway, "fixture", Some(target), false, home.path()).unwrap();
+        let root: serde_json::Value = serde_json::from_slice(&std::fs::read(&patch.target_path).unwrap()).unwrap();
+        let alias = &root["providers"]["ultimate-router"]["models"][1];
+        assert_eq!(alias["id"], "mel/gpt-6.1-terra");
+        assert_eq!(alias["samplingParams"]["reasoning_effort"], "xhigh");
+        assert_eq!(detect_pi_router_model(&patch.target_path, gateway).as_deref(), Some(target));
+    }
+
+    #[test]
     fn pi_snippet_selects_saved_model_and_detection_reads_it_from_models_json() {
         let home = TempHome::new("pi-model");
         let gateway = "http://127.0.0.1:3456";

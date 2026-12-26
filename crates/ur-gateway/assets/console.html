@@ -428,7 +428,7 @@
       width: 28px;
       height: 28px;
       border-radius: 7px;
-      background: linear-gradient(180deg, #ffa149 0%, var(--kumo-brand-orange) 48%, #d95604 100%);
+      background: url('/ui/brand.png') center / contain no-repeat;
       color: #ffffff;
       display: grid;
       place-items: center;
@@ -436,6 +436,7 @@
       box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.28), 0 1px 2px rgba(0, 0, 0, 0.14);
     }
 
+    .brand-glyph > svg { display: none; }
     .brand-text {
       display: flex;
       flex-direction: column;
@@ -2446,6 +2447,7 @@
           </div>
           <div class="grid-2" style="gap: 12px;">
             <div class="field">
+              <div id="pm-effort-slot"></div>
               <label class="field-label" for="pm-baseurl">Base URL Override <span class="field-label-opt">(optional)</span></label>
               <input id="pm-baseurl" name="base_url" class="input mono" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false" />
             </div>
@@ -2646,6 +2648,7 @@
       agentId: '',
       agentProviderId: '',
       agentModel: '',
+      agentEffort: 'default',
       agentGuide: '',
       agentDrafts: new Map(),
       lastAgentModel: null,
@@ -3761,6 +3764,7 @@
                 <div class="grid-2" style="gap:10px;">
                   <div class="field">
                     <label class="field-label" for="sim-model">Requested Model / Combo</label>
+                    ${effortPicker('sim-effort', f.effort)}
                     <input id="sim-model" class="input mono" value="${esc(f.model)}" placeholder="claude-sonnet-4-5 or combo name" />
                   </div>
                   <div class="field">
@@ -3989,12 +3993,13 @@
     function selectSetupAgent(id) {
       if (state.agentId === id) return;
       if (state.agentId) {
-        state.agentDrafts.set(state.agentId, { providerId: state.agentProviderId, model: state.agentModel });
+        state.agentDrafts.set(state.agentId, { providerId: state.agentProviderId, model: state.agentModel, effort: state.agentEffort });
       }
       const choice = state.agentDrafts.get(id) || state.lastAgentModel;
       state.agentId = id;
       state.agentProviderId = choice?.providerId || '';
       state.agentModel = choice?.model || '';
+      state.agentEffort = choice?.effort || 'default';
       state.agentGuide = '';
     }
 
@@ -4003,6 +4008,14 @@
         (provider.accepts_custom_model || provider.models.includes(model));
     }
 
+    function effortPicker(id, current = 'default') {
+      const levels = ['default','none','low','medium','high','xhigh','max','ultra'];
+      return `<select class="select" id="${id}" aria-label="Reasoning effort">${levels.map(level => `<option value="${level}"${current === level ? ' selected' : ''}>Effort: ${level}</option>`).join('')}</select>`;
+    }
+    function withEffort(model, effort) {
+      if (!model || !effort || effort === 'default') return model;
+      return model.replace(/\((none|low|medium|high|xhigh|max|ultra)\)$/i, '') + `(${effort})`;
+    }
     function agentModelControl(provider) {
       const options = provider.models.map(id => `<option value="${esc(id)}"${id === state.agentModel ? ' selected' : ''}>${esc(id)}</option>`).join('');
       if (provider.accepts_custom_model) {
@@ -4043,6 +4056,7 @@
                     <div class="field">
                       <label class="field-label" for="setup-agent-model">Model</label>
                       ${agentModelControl(provider)}
+                      ${effortPicker('setup-agent-effort', state.agentEffort)}
                     </div>
                     <div>
                       <button type="button" class="btn btn-primary" data-action="setup-agent"${modelValid ? '' : ' disabled'}>
@@ -4601,6 +4615,7 @@
           const t = document.getElementById('sim-tokens');
           const p = document.getElementById('sim-prompt');
           if (m) state.simForm.model = m.value;
+          state.simForm.effort = document.getElementById('sim-effort')?.value;
           if (t) state.simForm.token_count = Number(t.value) || 0;
           if (p) state.simForm.prompt = p.value;
         };
@@ -4614,7 +4629,7 @@
             state.simResult = await api('/api/v1/routing/simulate', {
               method: 'POST',
               body: {
-                model: state.simForm.model.trim() || 'auto',
+                model: withEffort(state.simForm.model.trim() || 'auto', state.simForm.effort),
                 prompt: state.simForm.prompt,
                 token_count: Number(state.simForm.token_count) || 0,
                 has_images: Boolean(state.simForm.has_images),
@@ -4738,6 +4753,7 @@
     }
 
     function openAddProviderModal(prefillProvider = '', prefillBaseUrl = '') {
+      document.getElementById('pm-effort-slot').innerHTML = effortPicker('pm-effort');
       const form = document.getElementById('provider-form');
       form?.reset();
       document.getElementById('pm-err-provider').textContent = '';
@@ -4762,7 +4778,7 @@
       container.innerHTML = comboModalTargets.map((t, idx) => `
         <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) 78px 28px;gap:6px;align-items:center;">
           <input class="input input-sm mono" data-cm-idx="${idx}" data-cm-field="provider" value="${esc(t.provider)}" placeholder="provider" />
-          <input class="input input-sm mono" data-cm-idx="${idx}" data-cm-field="model" value="${esc(t.model)}" placeholder="model-id" />
+          <div><input class="input input-sm mono" data-cm-idx="${idx}" data-cm-field="model" value="${esc(t.model)}" placeholder="model-id" />${effortPicker(`cm-effort-${idx}`, t.effort)}</div>
           <input class="input input-sm tabular" type="number" min="1" max="1000" data-cm-idx="${idx}" data-cm-field="weight" value="${esc(t.weight)}" title="Weight" />
           <button type="button" class="btn btn-ghost btn-sm btn-icon" data-cm-remove="${idx}" aria-label="Remove target" ${comboModalTargets.length <= 1 ? 'disabled' : ''}>×</button>
         </div>
@@ -4962,10 +4978,10 @@
       btn.disabled = true;
       try {
         const res = await api(`/api/v1/agents/${encodeURIComponent(agent.id)}/setup`, {
-          method: 'POST', body: { model: `${provider.id}/${model}` }
+          method: 'POST', body: { model: `${provider.id}/${withEffort(model, state.agentEffort)}` }
         });
         if (res.auto_patched) {
-          state.lastAgentModel = { providerId: provider.id, model };
+          state.lastAgentModel = { providerId: provider.id, model, effort: state.agentEffort };
           toast(`${agent.name} configured`, 'Restart this agent, or select another to reuse the model.', 'success');
           await loadAgents().catch(() => {});
         } else if (state.agentId === agent.id && state.agentProviderId === provider.id && state.agentModel === model) {
@@ -4981,9 +4997,12 @@
 
     document.addEventListener('change', (event) => {
       const id = event.target.id;
+      if (id === 'setup-agent-effort') state.agentEffort = event.target.value;
+      if (id.startsWith('cm-effort-')) comboModalTargets[Number(id.slice(10))].effort = event.target.value;
       if (id === 'setup-agent-id' || id === 'setup-agent-provider') {
         if (id === 'setup-agent-id') selectSetupAgent(event.target.value);
         else {
+          state.agentEffort = 'default';
           state.agentProviderId = event.target.value;
           state.agentModel = '';
           state.agentGuide = '';
@@ -5276,6 +5295,7 @@
           if (state.lastAgentModel) {
             state.agentProviderId = state.lastAgentModel.providerId;
             state.agentModel = state.lastAgentModel.model;
+            state.agentEffort = state.lastAgentModel.effort || 'default';
             state.agentGuide = '';
             renderView();
             document.getElementById('setup-agent-model')?.focus();
@@ -5427,6 +5447,7 @@
           label: label || providerId,
           name: label || providerId,
           auth_type: authType,
+          reasoning_effort: document.getElementById('pm-effort').value,
           api_key: authType === 'oauth' ? undefined : (apiKey || undefined),
           oauth_access_token: authType === 'oauth' ? (apiKey || undefined) : undefined,
           base_url_override: baseUrl || undefined,
@@ -5470,7 +5491,7 @@
       const targets = comboModalTargets
         .map((t, idx) => {
           const prov = t.provider.trim();
-          const mod = t.model.trim();
+          const mod = withEffort(t.model.trim(), t.effort);
           return {
             target: prov && mod ? `${prov},${mod}` : '',
             provider: prov,

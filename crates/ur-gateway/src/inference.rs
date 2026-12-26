@@ -665,6 +665,18 @@ fn collect_available_models(state: &GatewayState) -> Vec<(String, String)> {
 
     // 1. Virtual auto / scenario models
     push_model("auto".to_string(), "ultimate-router".to_string());
+    for agent in ["pi", "opencode", "codex", "claude-code"] {
+        if state
+            .storage
+            .kv_get(&format!("desktop.live-route.{agent}"))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("on")
+        {
+            push_model(format!("ur-live-{agent}"), "ultimate-router".to_string());
+        }
+    }
     if cfg.virtual_models.vision_bridge_model.is_some() {
         push_model("vision-bridge".to_string(), "ultimate-router".to_string());
     }
@@ -699,7 +711,9 @@ fn collect_available_models(state: &GatewayState) -> Vec<(String, String)> {
                 })
                 .unwrap_or_default();
             for model in defaults {
-                push_model(model.clone(), owner.clone());
+                if owner != "mel" {
+                    push_model(model.clone(), owner.clone());
+                }
                 push_model(format!("{owner}/{model}"), owner.clone());
             }
         }

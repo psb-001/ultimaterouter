@@ -154,7 +154,7 @@ impl NavPage {
                 "Live gateway telemetry, active upstreams, throughput, and request health."
             }
             Self::Providers => {
-                "574 built-in AI providers, OAuth PKCE/Device logins, API keys, and local discovery."
+                "575 built-in AI providers, OAuth PKCE/Device logins, API keys, and local discovery."
             }
             Self::Routing => {
                 "CCR automatic scenarios, priority rules, rewrite ops, and live route simulator."
@@ -268,9 +268,11 @@ pub enum BackendCommand {
     ToggleGateway(bool),
     RefreshAll,
     UpsertAccount(ProviderAccountConfig),
+    SetAccountEffort(String, String),
     DeleteAccount(String),
     TestAccount(String),
     RefreshProviderModels(String),
+    ProbeModels { targets: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool> },
     DiscoverLocalProviders,
     SaveScenarios(ScenarioRoutingConfig),
     UpsertRule(RoutingRule),
@@ -280,6 +282,7 @@ pub enum BackendCommand {
     DeleteCombo(String),
     ApplyPreset(String),
     SetupAgent {
+        live: bool,
         agent_id: String,
         dry_run: bool,
         model: Option<String>,
@@ -443,6 +446,7 @@ pub struct AddProviderModalState {
     pub api_key_edit: TextEdit,
     pub base_url_edit: TextEdit,
     pub models_edit: TextEdit,
+    pub effort: Option<String>,
     pub oauth_url: Option<String>,
     pub oauth_code: Option<String>,
     oauth_attempt: Option<(uuid::Uuid, tokio::sync::watch::Sender<bool>)>,
@@ -460,6 +464,7 @@ impl Default for AddProviderModalState {
             api_key_edit: TextEdit::new(""),
             base_url_edit: TextEdit::new(""),
             models_edit: TextEdit::new(""),
+            effort: None,
             oauth_url: None,
             oauth_code: None,
             oauth_attempt: None,
@@ -475,6 +480,7 @@ impl AddProviderModalState {
         self.open = true;
         self.advanced = false;
         self.saving = false;
+        self.effort = None;
         self.provider_id = spec.id.clone();
         self.label_edit.replace_text(spec.name.clone());
         self.api_key_edit.clear();
@@ -489,6 +495,7 @@ impl AddProviderModalState {
         self.open = true;
         self.advanced = false;
         self.saving = false;
+        self.effort = None;
         self.provider_id = account.provider_id.clone();
         self.label_edit.replace_text(account.label.clone());
         self.api_key_edit
@@ -1245,7 +1252,15 @@ pub struct AppState {
     pub last_saved_agent_model: AgentModelSelection,
     pub agent_provider_picker: rune_kit::ComboboxState,
     pub agent_model_picker: rune_kit::ComboboxState,
+    pub agent_effort_picker: rune_kit::ComboboxState,
     pub agent_details_open: bool,
+    pub probe_results: HashMap<String, &'static str>,
+    pub probe_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub probe_confirm: Vec<String>,
+    pub probe_done: usize,
+    pub probe_ok: usize,
+    pub probe_total: usize,
+    pub probe_status: &'static str,
     pub agent_setup_pending: bool,
     pub agent_setup_feedback: Option<AgentSetupFeedback>,
     pub archive_query: TextEdit,
@@ -1260,6 +1275,7 @@ pub struct AppState {
     pub add_provider_modal: AddProviderModalState,
     pub last_test_result: Option<AccountTestBanner>,
     pub discovered_models: HashMap<String, Vec<String>>,
+    pub account_efforts: HashMap<String, String>,
 
     // ── Routing View State ──────────────────────────────────────────────────
     pub scenario_default_edit: TextEdit,
@@ -1364,7 +1380,10 @@ impl AppState {
             last_saved_agent_model: AgentModelSelection::default(),
             agent_provider_picker: Default::default(),
             agent_model_picker: Default::default(),
+            agent_effort_picker: Default::default(),
             agent_details_open: false,
+            probe_results: HashMap::new(), probe_cancel: None, probe_confirm: vec![],
+            probe_done: 0, probe_ok: 0, probe_total: 0, probe_status: "",
             agent_setup_pending: false,
             agent_setup_feedback: None,
             archive_query: TextEdit::new(""),
@@ -1378,6 +1397,7 @@ impl AppState {
             add_provider_modal: AddProviderModalState::default(),
             last_test_result: None,
             discovered_models: HashMap::new(),
+            account_efforts: HashMap::new(),
 
             scenario_default_edit: TextEdit::new(""),
             scenario_background_edit: TextEdit::new(""),
@@ -1832,6 +1852,7 @@ impl AppState {
                 .unwrap_or_else(|| self.last_saved_agent_model.clone());
             self.agent_provider_picker = Default::default();
             self.agent_model_picker = Default::default();
+            self.agent_effort_picker = Default::default();
             self.agent_details_open = false;
             self.agent_setup_feedback = None;
         }
@@ -1839,7 +1860,8 @@ impl AppState {
 
     pub fn saved_agent_target(&self, id: &str) -> Option<&str> {
         let row = self.agents.iter().find(|row| row.spec.id == id && row.configured_for_ur)?;
-        row.detected_model.as_deref().or_else(|| self.saved_agent_targets.get(id).map(String::as_str))
+        row.detected_model.as_deref().filter(|m| !m.starts_with("ur-live-"))
+            .or_else(|| self.saved_agent_targets.get(id).map(String::as_str))
     }
 
     /// Restore the saved setup after the first gateway snapshot (or a rescan) arrives.
@@ -1876,6 +1898,19 @@ impl AppState {
         }
     }
 
+    pub fn start_model_probes(&mut self) {
+        if self.probe_cancel.is_some() || self.probe_confirm.is_empty() { return; }
+        let targets = std::mem::take(&mut self.probe_confirm);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.probe_total = targets.len();
+        self.probe_ok = 0;
+        self.probe_done = 0;
+        self.probe_results.clear();
+        self.probe_status = "Testing";
+        self.probe_cancel = Some(cancel.clone());
+        self.send_cmd(BackendCommand::ProbeModels { targets, cancel });
+    }
+
     pub fn remember_saved_agent_model(&mut self, target: &str) {
         if let Some((provider, model)) = target.split_once('/') {
             self.last_saved_agent_model = AgentModelSelection {
@@ -1886,10 +1921,15 @@ impl AppState {
     }
 
     pub fn setup_agent_model(&mut self, id: &'static str, model: &str, dry_run: bool) {
+        self.setup_agent_route(id, model, dry_run, false);
+    }
+
+    pub fn setup_agent_route(&mut self, id: &'static str, model: &str, dry_run: bool, live: bool) {
         if self.agent_setup_pending {
             return;
         }
         let cmd = BackendCommand::SetupAgent {
+            live,
             agent_id: id.to_string(),
             dry_run,
             model: Some(model.to_string()),
@@ -3746,10 +3786,10 @@ mod tests {
     }
 
     #[test]
-    fn app_state_new_loads_real_574_providers_and_42_agents() {
+    fn app_state_new_loads_real_575_providers_and_42_agents() {
         let state = AppState::new();
-        assert_eq!(ProviderRegistry::global().len(), 574);
-        assert_eq!(state.filtered_providers().len(), 574);
+        assert_eq!(ProviderRegistry::global().len(), 575);
+        assert_eq!(state.filtered_providers().len(), 575);
         assert_eq!(state.agents.len(), 42);
         assert!(!state.gateway_running);
         assert_eq!(state.gateway_base_url(), "http://127.0.0.1:3456");
@@ -3822,7 +3862,7 @@ mod tests {
 
         // All with empty search keeps all 574 and floats configured accounts first.
         let all = state.filtered_providers();
-        assert_eq!(all.len(), 574);
+        assert_eq!(all.len(), 575);
         for spec in all.iter().take(7) {
             assert!(
                 state.is_provider_configured(&spec.id),

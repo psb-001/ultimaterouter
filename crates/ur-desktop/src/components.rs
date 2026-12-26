@@ -106,17 +106,9 @@ impl ButtonSize {
 
 /// Precision geometric router-node emblem rendered inside [`brand_mark`].
 /// Depicts three routed upstream nodes converging cleanly through a central gateway hub.
-static ROUTER_EMBLEM_ICON: Icon = Icon {
-    name: "ur-router-emblem",
-    view: 24.0,
-    body: concat!(
-        r#"<path d="M5.5 6.5h4.2l3.8 5.5-3.8 5.5H5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<path d="M13.5 12h5.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
-        r#"<circle cx="5.2" cy="6.5" r="1.9" fill="currentColor"/>"#,
-        r#"<circle cx="5.2" cy="17.5" r="1.9" fill="currentColor"/>"#,
-        r#"<circle cx="19.0" cy="12.0" r="2.2" fill="currentColor"/>"#,
-    ),
-};
+static BRAND_PIXELS: std::sync::LazyLock<rune::Pixels> = std::sync::LazyLock::new(|| {
+    rune::Pixels::from_rgba(64, 64, include_bytes!("brand-64.rgba").to_vec())
+});
 
 /// Signature Cloudflare Kumo two-layer `LayerCard`.
 ///
@@ -325,6 +317,30 @@ pub fn kumo_secondary_button<M>(
 }
 
 /// Cloudflare Kumo ghost button (transparent at rest, subtle `t.tint` fill on hover).
+pub fn effort_control(k: &Kit, t: &KumoTokens, key: &'static str, current: &str, update: impl Fn(&mut crate::state::AppState, &'static str) + 'static) -> El {
+    let levels = ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"];
+    let index = levels.iter().position(|&v| v == current).unwrap_or(0);
+    let next = levels[(index + 1) % levels.len()];
+    kumo_ghost_button(k,t,key,&format!("Effort: {}  ›",levels[index]),ButtonSize::Sm,move |st: &mut crate::state::AppState| update(st,next))
+}
+
+pub fn target_effort(k: &Kit, t: &KumoTokens, key: &'static str, value: &str, edit: fn(&mut crate::state::AppState) -> &mut rune::TextEdit) -> El {
+    fn split(value: &str) -> (&str, &str) {
+        if let Some((base, level)) = value.trim().strip_suffix(')').and_then(|v| v.rsplit_once('('))
+            && level.parse::<ur_core::ThinkingLevel>().is_ok() { return (base, level); }
+        (value.trim(), "default")
+    }
+    let current = split(value.lines().next().unwrap_or_default()).1;
+    effort_control(k,t,key,current,move |st, level| {
+        let field = edit(st);
+        let updated = field.text.lines().map(|line| {
+            let base = split(line).0;
+            if level == "default" || base.is_empty() { base.to_owned() } else { format!("{base}({level})") }
+        }).collect::<Vec<_>>().join("\n");
+        field.replace_text(updated);
+    })
+}
+
 pub fn kumo_ghost_button<M>(
     k: &Kit,
     t: &KumoTokens,
@@ -660,28 +676,9 @@ pub fn empty_state(k: &Kit, t: &KumoTokens, title: &str, subtitle: &str, action:
     card
 }
 
-/// Ultimate Router brand mark: Cloudflare Orange (`#f6821f`) precision geometric router node
-/// emblem + crisp `"Ultimate Router"` semibold wordmark when `!compact`.
-pub fn brand_mark(k: &Kit, t: &KumoTokens, compact: bool) -> El {
-    let emblem = row()
-        .size(26.0, 26.0)
-        .radius(k.radius.sm)
-        .continuous_corners()
-        .fill(t.brand_orange)
-        .box_shadow(Shadow {
-            y: 1.0,
-            color: t.top_sheen,
-            inset: true,
-            ..Shadow::default()
-        })
-        .box_shadow(Shadow {
-            y: 1.0,
-            blur: 3.0,
-            color: t.shadow_drop,
-            ..Shadow::default()
-        })
-        .center()
-        .child(icon(&ROUTER_EMBLEM_ICON, 15.0).color(Color::WHITE));
+/// Same artwork as the packaged app icon, downsampled from docs/assets/logo-mark.png.
+pub fn brand_mark(_k: &Kit, t: &KumoTokens, compact: bool) -> El {
+    let emblem = row().size(26.0, 26.0).pixels(&BRAND_PIXELS);
 
     if compact {
         return emblem;

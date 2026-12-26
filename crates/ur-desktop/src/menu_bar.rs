@@ -201,30 +201,7 @@ impl Reading {
 }
 
 fn router_icon() -> TrayIcon {
-    const SIZE: u32 = 44;
-    let routes = [
-        ((9.0, 10.0), (22.0, 22.0)),
-        ((9.0, 34.0), (22.0, 22.0)),
-        ((22.0, 22.0), (35.0, 22.0)),
-    ];
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let mut coverage = 0.0_f32;
-            for ((ax, ay), (bx, by)) in routes {
-                let (dx, dy) = (bx - ax, by - ay);
-                let u = (((p.0 - ax) * dx + (p.1 - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                let distance = (p.0 - (ax + u * dx)).hypot(p.1 - (ay + u * dy));
-                coverage = coverage.max((2.1 - distance).clamp(0.0, 1.0));
-            }
-            for (cx, cy) in [(9.0, 10.0), (9.0, 34.0), (22.0, 22.0), (35.0, 22.0)] {
-                coverage = coverage.max((4.1 - (p.0 - cx).hypot(p.1 - cy)).clamp(0.0, 1.0));
-            }
-            rgba.extend([0, 0, 0, (coverage * 255.0) as u8]);
-        }
-    }
-    TrayIcon::rgba(SIZE, SIZE, rgba).template(true)
+    TrayIcon::rgba(64, 64, include_bytes!("brand-64.rgba").to_vec())
 }
 
 #[cfg(test)]

@@ -276,6 +276,7 @@ fn virtual_models_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
         .w_full()
         .gap(14.0)
         .child(vision_field)
+        .child(crate::components::target_effort(k,t,"vision-effort",&s.vision_bridge_edit.text,|st| &mut st.vision_bridge_edit))
         .child(search_provider_field)
         .child(search_key_field)
         .child(Divider::horizontal().build(k))
