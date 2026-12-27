@@ -412,7 +412,7 @@ fn detect_editor_extension(id: &str, home_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Read Pi's single registered router model without reading or returning credentials.
+/// Read the first (most recently saved) Pi router model without reading or returning credentials.
 pub fn detect_pi_router_model(path: &Path, gateway_base_url: &str) -> Option<String> {
     if fs::metadata(path).ok()?.len() > MAX_INSPECT_BYTES {
         return None;
@@ -424,10 +424,6 @@ pub fn detect_pi_router_model(path: &Path, gateway_base_url: &str) -> Option<Str
     }
     let models = provider["models"].as_array()?;
     let selected = models.first()?["id"].as_str()?;
-    if models.len() == 2 {
-        let (base, suffix) = selected.strip_suffix(')')?.rsplit_once('(')?;
-        if models[1]["id"] != base || suffix.parse::<ur_core::ThinkingLevel>().is_err() { return None; }
-    } else if models.len() != 1 { return None; }
     Some(selected.to_owned())
 }
 

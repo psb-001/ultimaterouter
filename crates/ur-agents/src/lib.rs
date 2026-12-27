@@ -17,6 +17,9 @@ pub mod presets;
 pub mod statusline;
 
 // Flat convenience re-exports for downstream crates (`ur-gateway`, `ur-cli`, `ur-desktop`)
+mod model_list;
+pub use model_list::{ModelChanges, has_model_list, read_model_list};
+
 pub use catalog::{
     AGENT_COUNT, AgentCategory, AgentSpec, acp_capable_agents, agent_aliases, agents_by_category,
     all_agents, auto_patchable_agents, find_agent,
@@ -27,7 +30,7 @@ pub use detect::{
     inspect_config_for_router, resolve_agent_config_path,
 };
 pub use patcher::{
-    AgentConfigSnippet, ConfigFormat, PatchResult, apply_agent_config, apply_agent_config_in_home,
+    AgentConfigSnippet, ConfigFormat, PatchResult, apply_model_changes, apply_agent_config, apply_agent_config_in_home,
     backup_path_for, build_agent_env, generate_agent_snippet, normalize_root_url,
     restore_agent_backup, restore_agent_backup_in_home,
 };
@@ -377,6 +380,44 @@ mod tests {
         assert_eq!(alias["id"], "mel/gpt-6.1-terra");
         assert_eq!(alias["samplingParams"]["reasoning_effort"], "xhigh");
         assert_eq!(detect_pi_router_model(&patch.target_path, gateway).as_deref(), Some(target));
+    }
+
+    #[test]
+    fn model_list_batch_updates_have_one_restorable_backup() {
+        for spec in all_agents().iter().filter(|a|has_model_list(a.id)) {
+            let home = TempHome::new(spec.id);
+            let gateway = "http://127.0.0.1:3456";
+            let original = apply_agent_config_in_home(spec.id, gateway, "test", Some("mel/old(high)"), false, home.path()).unwrap();
+            assert_eq!(read_model_list(spec.id,&original.target_path),["mel/old(high)"],"{}",spec.id);
+            let changes = ModelChanges {added:vec!["openai/new".into(),"groq/new".into()],removed:vec!["mel/old(high)".into()]};
+            let patch = crate::patcher::patch_in_home(spec.id,gateway,"test",Some("groq/new"),false,home.path(),&changes).unwrap();
+            assert_eq!(std::fs::read_to_string(patch.backup_path.unwrap()).unwrap(),original.new_content);
+            let mut models=read_model_list(spec.id,&patch.target_path);
+            models.sort();
+            assert_eq!(models,["groq/new","openai/new"],"{}",spec.id);
+            assert!(!patch.new_content.contains("mel/old"));
+        }
+    }
+
+    #[test]
+    fn adding_models_preserves_other_providers_without_duplicates() {
+        for agent in ["pi", "opencode", "openclaw", "crush", "zed", "continue", "factory-droid", "github-copilot"] {
+            let home = TempHome::new(agent);
+            let gateway = "http://127.0.0.1:3456";
+            for model in ["mel/alpha", "openai/beta", "openai/beta"] {
+                let patch = apply_agent_config_in_home(agent, gateway, "test", Some(model), false, home.path())
+                    .unwrap_or_else(|e| panic!("{agent}: {e}"));
+                if model == "openai/beta" {
+                    assert!(patch.new_content.contains("mel/alpha"), "{agent}");
+                    assert!(patch.new_content.contains("openai/beta"), "{agent}");
+                    if agent == "pi" {
+                        assert_eq!(detect_pi_router_model(&patch.target_path, gateway).as_deref(), Some(model));
+                    }
+                }
+            }
+            let repeat = apply_agent_config_in_home(agent, gateway, "test", Some("openai/beta"), true, home.path()).unwrap();
+            assert!(!repeat.changed, "{agent} duplicated a saved model");
+        }
     }
 
     #[test]

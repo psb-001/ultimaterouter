@@ -39,6 +39,9 @@ pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<El>) -> El {
             agent,
             selected.map(|a| a.spec.id),
             s.agent_setup_pending,
+            s.model_changes
+                .get(agent.spec.id)
+                .is_some_and(|c| !c.is_empty()),
             k,
             t,
         ));
@@ -117,12 +120,15 @@ fn agent_row(
     agent: &AgentRowView,
     selected: Option<&str>,
     disabled: bool,
+    dirty: bool,
     k: &Kit,
     t: &KumoTokens,
 ) -> El {
     let id = agent.spec.id;
     let selected = selected == Some(id);
-    let status = if !agent.installed && agent.configured_for_ur {
+    let status = if dirty {
+        "Unsaved"
+    } else if !agent.installed && agent.configured_for_ur {
         "Config only"
     } else if agent.configured_for_ur {
         "Configured"
@@ -168,6 +174,192 @@ fn agent_row(
     item
 }
 
+fn model_list(
+    s: &AppState,
+    agent: &AgentRowView,
+    k: &Kit,
+    t: &KumoTokens,
+    providers: &[ConfiguredModelProvider],
+) -> El {
+    let id = agent.spec.id;
+    let empty = ur_agents::ModelChanges::default();
+    let changes = s.model_changes.get(id).unwrap_or(&empty);
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&String>>::new();
+    for target in agent.models.iter().chain(&changes.added) {
+        if let Some((p, _)) = target.split_once('/') {
+            groups.entry(p).or_default().push(target);
+        }
+    }
+    let remaining = agent
+        .models
+        .iter()
+        .filter(|m| !changes.removed.contains(m))
+        .collect::<Vec<_>>();
+    let count = remaining.len() + changes.added.len();
+    let mut body = col().key("agent-inventory").w_full().gap(6.0);
+    if agent.live_route {
+        body = body.child(
+            text("Live routing is on. All models use one destination until you save the list.")
+                .font(ty::SECONDARY_MEDIUM)
+                .color(t.brand_text)
+                .wrap(),
+        );
+    }
+    if groups.is_empty() {
+        return body.child(
+            text("Choose models from one or more providers, then save them together.")
+                .font(ty::SECONDARY)
+                .color(t.text_subtle)
+                .wrap(),
+        );
+    }
+    let title = if count == 1 {
+        "1 model".to_owned()
+    } else {
+        format!("{count} models")
+    };
+    body = body.child(text(title).font(ty::SECONDARY_MEDIUM).color(t.text_subtle));
+    let mut list = col()
+        .w_full()
+        .gap(6.0)
+        .max_h(244.0)
+        .scroll(ScrollSpec::default())
+        .key(format!("model-scroll-{id}"));
+    for (provider, models) in groups {
+        let name = providers
+            .iter()
+            .find(|p| p.id == provider)
+            .map_or(provider, |p| p.name.as_str());
+        let mut group = col()
+            .w_full()
+            .radius(k.radius.md)
+            .border(1.0, t.hairline)
+            .child(
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .fill(t.tint)
+                    .child(crate::components::provider_icon_el(
+                        k, t, provider, name, 18.0,
+                    ))
+                    .child(text(name).font(ty::SECONDARY_SEMIBOLD).color(t.text_strong)),
+            );
+        for target in models {
+            let (_, model) = target.split_once('/').unwrap();
+            let (model, effort) = split_effort(provider, model);
+            let added = changes.added.contains(target);
+            let removed = changes.removed.contains(target);
+            let mut line = row()
+                .key(format!("listed-{target}"))
+                .items_center()
+                .w_full()
+                .px(10.0)
+                .gap(8.0)
+                .min_h(34.0)
+                .child(
+                    text(model)
+                        .font(ty::SECONDARY)
+                        .color(if removed {
+                            t.text_subtle
+                        } else {
+                            t.text_strong
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                );
+            if let Some(level) = effort {
+                line = line.child(
+                    text(format!("Effort · {level}"))
+                        .font(ty::CAPTION)
+                        .color(t.text_subtle),
+                );
+            }
+            if added || removed {
+                line = line.child(
+                    text(if added { "New" } else { "Removing" })
+                        .font(ty::CAPTION)
+                        .color(t.brand_text),
+                );
+            }
+            if !s.agent_setup_pending {
+                let value = target.clone();
+                line = line.child(kumo_ghost_button(
+                    k,
+                    t,
+                    format!("toggle-{target}"),
+                    if removed || added { "Undo" } else { "Remove" },
+                    ButtonSize::Sm,
+                    move |st: &mut AppState| {
+                        let edit = st.model_changes.entry(id.to_owned()).or_default();
+                        if added {
+                            edit.added.retain(|m| m != &value);
+                        } else if removed {
+                            edit.removed.retain(|m| m != &value);
+                        } else {
+                            edit.removed.push(value.clone());
+                        }
+                        st.agent_setup_feedback = None;
+                    },
+                ));
+            }
+            group = group.child(line);
+        }
+        list = list.child(group);
+    }
+    body = body.child(list);
+    if (!changes.is_empty() || agent.live_route) && !s.agent_setup_pending {
+        let mut actions = row().items_center().gap(8.0);
+        let saved = s
+            .saved_agent_target(id)
+            .and_then(|target| remaining.iter().copied().find(|m| m.as_str() == target));
+        if let Some(primary) = changes
+            .added
+            .last()
+            .or(saved)
+            .or_else(|| remaining.first().copied())
+        {
+            let primary = primary.clone();
+            actions = actions.child(kumo_primary_button(
+                k,
+                t,
+                "agent-save",
+                if changes.is_empty() {
+                    "Use model list"
+                } else {
+                    "Save changes"
+                },
+                ButtonSize::Base,
+                move |st: &mut AppState| st.setup_agent_model(id, &primary, false),
+            ));
+        } else {
+            actions = actions.child(
+                text("Keep at least one model.")
+                    .font(ty::SECONDARY)
+                    .color(t.text_subtle),
+            );
+        }
+        if !changes.is_empty() {
+            actions = actions.child(kumo_ghost_button(
+                k,
+                t,
+                "discard-model-changes",
+                "Discard",
+                ButtonSize::Sm,
+                move |st: &mut AppState| {
+                    st.model_changes.remove(id);
+                    st.agent_setup_feedback = None;
+                },
+            ));
+        }
+        body = body.child(actions);
+    }
+    body
+}
+
 fn agent_setup(
     s: &AppState,
     agent: &AgentRowView,
@@ -201,14 +393,17 @@ fn agent_setup(
         );
     }
 
-    if let Some(saved) = s.saved_agent_target(id) {
+    let multi = ur_agents::has_model_list(id);
+    if let Some(saved) = s.saved_agent_target(id)
+        && (!multi || agent.models.is_empty())
+    {
         let mut saved_row = row()
             .key("agent-saved-setup")
             .items_center()
             .w_full()
             .gap(8.0)
             .child(
-                text(format!("Saved: {saved}"))
+                text(format!("Last saved: {saved}"))
                     .font(ty::CAPTION)
                     .color(t.text_subtle)
                     .min_w(0.0)
@@ -256,6 +451,18 @@ fn agent_setup(
         .iter()
         .find(|p| Some(p.id.as_str()) == last.provider_id.as_deref())
         .and_then(|p| setup_target(p, last.model_id.as_deref()?));
+
+    if multi {
+        body = body.child(model_list(s, agent, k, t, &providers));
+        if !providers.is_empty() {
+            body = body.child(
+                text("Add models")
+                    .font(ty::SECONDARY_SEMIBOLD)
+                    .color(t.text_strong)
+                    .pt(6.0),
+            );
+        }
+    }
 
     if providers.is_empty() {
         body = body
@@ -342,14 +549,13 @@ fn agent_setup(
                 .w_full()
                 .gap(8.0);
             if !levels.is_empty() {
-                let options: Vec<_> =
-                    std::iter::once(ComboboxOption::new("default", "Inherit"))
-                        .chain(
-                            levels
-                                .iter()
-                                .map(|&level| ComboboxOption::new(level, level)),
-                        )
-                        .collect();
+                let options: Vec<_> = std::iter::once(ComboboxOption::new("default", "Inherit"))
+                    .chain(
+                        levels
+                            .iter()
+                            .map(|&level| ComboboxOption::new(level, level)),
+                    )
+                    .collect();
                 let base = model.to_owned();
                 details = details.child(text("Effort").font(ty::SECONDARY)).child(
                     Combobox::new(
@@ -389,23 +595,44 @@ fn agent_setup(
             && !s.agent_setup_pending
         {
             let model = target.to_string();
-            actions = actions.child(kumo_primary_button(
-                k,
-                t,
-                "agent-save",
-                "Save setup",
-                ButtonSize::Base,
-                move |st: &mut AppState| st.setup_agent_model(id, &model, false),
-            ));
-            if matches!(id, "pi" | "opencode" | "codex" | "claude-code") {
-                let model = target.to_string();
-                actions = actions.child(kumo_ghost_button(
+            if multi {
+                if agent.models.contains(&model)
+                    || s.model_changes
+                        .get(id)
+                        .is_some_and(|c| c.added.contains(&model))
+                {
+                    actions = actions.child(
+                        text("Already in list")
+                            .font(ty::SECONDARY)
+                            .color(t.text_subtle),
+                    );
+                } else {
+                    actions = actions.child(kumo_secondary_button(
+                        k,
+                        t,
+                        "agent-stage",
+                        "Add to list",
+                        ButtonSize::Base,
+                        move |st: &mut AppState| {
+                            st.select_agent(id);
+                            let changes = st.model_changes.entry(id.to_string()).or_default();
+                            if !changes.added.contains(&model) {
+                                changes.added.push(model.clone());
+                            }
+                            st.agent_model_picker = Default::default();
+                            st.agent_effort_picker = Default::default();
+                            st.agent_setup_feedback = None;
+                        },
+                    ));
+                }
+            } else {
+                actions = actions.child(kumo_primary_button(
                     k,
                     t,
-                    "agent-save-live",
-                    "Save live route",
-                    ButtonSize::Sm,
-                    move |st: &mut AppState| st.setup_agent_route(id, &model, false, true),
+                    "agent-save",
+                    "Save setup",
+                    ButtonSize::Base,
+                    move |st: &mut AppState| st.setup_agent_model(id, &model, false),
                 ));
             }
         } else if s.agent_setup_pending {
@@ -522,7 +749,7 @@ fn agent_setup(
         body = body.child(tests);
     }
 
-    if reusable_target.is_some() && reusable_target != target && !s.agent_setup_pending {
+    if !multi && reusable_target.is_some() && reusable_target != target && !s.agent_setup_pending {
         body = body.child(row().key("agent-reuse-actions").child(kumo_ghost_button(
             k,
             t,
@@ -550,7 +777,7 @@ fn agent_setup(
                 .build(k)
                 .key("agent-setup-feedback"),
         );
-        if result.tone == StatusTone::Success {
+        if !multi && result.tone == StatusTone::Success {
             body = body.child(
                 text("Select another agent to reuse this model.")
                     .key("agent-reuse-hint")
@@ -592,6 +819,43 @@ fn agent_setup(
         )));
     }
     if show_details {
+        if matches!(id, "pi" | "opencode" | "codex" | "claude-code")
+            && !s.agent_setup_pending
+            && s.model_changes.get(id).is_none_or(|c| c.is_empty())
+            && let Some(model) = target.clone()
+        {
+            body = body
+                .child(
+                    text("Live routing overrides every model selection in this agent.")
+                        .font(ty::SECONDARY)
+                        .color(t.text_subtle)
+                        .wrap(),
+                )
+                .child(row().child(kumo_secondary_button(
+                    k,
+                    t,
+                    "agent-save-live",
+                    "Use live route",
+                    ButtonSize::Sm,
+                    move |st: &mut AppState| st.setup_agent_route(id, &model, false, true),
+                )));
+        }
+        if id == "pi"
+            && let Some(saved) = s.saved_agent_target(id)
+            && !agent.models.is_empty()
+            && let Ok(snippet) =
+                generate_agent_snippet(id, &s.gateway_base_url(), "ur-local-key", Some(saved))
+            && let Some(cmd) = snippet.launch_command.as_deref()
+        {
+            body = body.child(row().child(copy_button(
+                s,
+                k,
+                t,
+                "agent-copy-saved-launch",
+                "Copy Pi launch command",
+                cmd,
+            )));
+        }
         body = body.child(details(s, agent, target.as_deref(), k, t).key("agent-details-content"));
     }
     body
@@ -1027,11 +1291,15 @@ mod tests {
             );
             rt.click("stop-probes");
             assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+            rt.click("agent-stage");
+            rt.frame(0.0);
+            assert!(rx.try_recv().is_err());
             rt.click("agent-save");
 
             let BackendCommand::SetupAgent {
                 agent_id,
                 live: false,
+                changes: _,
                 dry_run,
                 model,
             } = rx.try_recv().unwrap()
@@ -1088,6 +1356,36 @@ mod tests {
     }
 
     #[test]
+    fn list_edits_can_be_undone_before_saving_multiple_providers() {
+        let mut s = AppState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        s.cmd_tx = Some(tx);
+        s.select_agent("pi");
+        let agent = s.agents.iter_mut().find(|a| a.spec.id == "pi").unwrap();
+        agent.models = vec!["openai/first".into(), "mel/second".into()];
+        s.model_changes.entry("pi".into()).or_default().added =
+            vec!["groq/third".into(), "mel/fourth".into()];
+        let mut rt = Runtime::new(s, render, (900.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("toggle-mel/second");
+        rt.frame(0.0);
+        assert_eq!(rt.state.model_changes["pi"].removed, ["mel/second"]);
+        rt.click("toggle-mel/second");
+        rt.frame(0.0);
+        assert!(rt.state.model_changes["pi"].removed.is_empty());
+        rt.click("toggle-openai/first");
+        rt.frame(0.0);
+        assert!(rx.try_recv().is_err());
+        rt.click("agent-save");
+        let BackendCommand::SetupAgent { changes, model, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes.removed, ["openai/first"]);
+        assert_eq!(changes.added, ["groq/third", "mel/fourth"]);
+        assert_eq!(model.as_deref(), Some("mel/fourth"));
+    }
+
+    #[test]
     fn fresh_snapshot_shows_saved_model_and_allows_saving_again() {
         let mut s = AppState::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1111,12 +1409,14 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("agent-saved-setup").is_some());
         assert!(rt.find("agent-copy-saved-launch").is_some());
-        assert!(rt.find("agent-save").is_some());
+        assert!(rt.find("agent-stage").is_some());
         assert_eq!(
             rt.state.agent_model_selection.model_id.as_deref(),
             Some("kimi-k3.2-flash")
         );
 
+        rt.click("agent-stage");
+        rt.frame(0.0);
         rt.click("agent-save");
         let BackendCommand::SetupAgent {
             agent_id, model, ..

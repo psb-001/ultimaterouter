@@ -523,6 +523,32 @@ async fn mel_auto_and_pinned_model_support_streaming_and_json() {
 }
 
 #[tokio::test]
+async fn agent_can_switch_providers_even_with_an_old_live_target() {
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    for provider in ["openai", "groq"] {
+        cfg.providers.push(make_account(
+            &format!("{provider}-test"), provider,
+            &format!("{}/v1", upstream.base_url()),
+            WireFormat::OpenAiChat, "fixture", vec![],
+        ));
+    }
+    let (server, state, url) = spawn_gateway(cfg).await;
+    state.storage.kv_set("desktop.agent-target.pi", "openai/old").unwrap();
+    let client = reqwest::Client::new();
+    state.storage.kv_set("desktop.live-route.pi", "off").unwrap();
+    for (prefix, provider) in [("", "openai"), ("", "groq"), ("/agent/pi", "openai"), ("/agent/pi", "groq")] {
+        let response = client.post(format!("{url}{prefix}/v1/chat/completions"))
+            .json(&json!({"model":format!("{provider}/shared"),"messages":[{"role":"user","content":"hello"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.headers()["x-ur-provider"], provider);
+        assert_eq!(response.headers()["x-ur-model"], "shared");
+    }
+    server.stop().await.unwrap();
+    upstream.stop();
+}
+
+#[tokio::test]
 async fn live_agent_switches_upstream_without_restarting() {
     let upstream = start_mock_upstream().await;
     let mut cfg = UltimateConfig::default();
@@ -542,8 +568,8 @@ async fn live_agent_switches_upstream_without_restarting() {
             .kv_set("desktop.agent-target.pi", &format!("openai/{model}"))
             .unwrap();
         let r = client
-            .post(format!("{url}/v1/chat/completions"))
-            .json(&json!({"model":"ur-live-pi","messages":[{"role":"user","content":"hello"}]}))
+            .post(format!("{url}/agent/pi/v1/chat/completions"))
+            .json(&json!({"model":"openai/first-model","messages":[{"role":"user","content":"hello"}]}))
             .send()
             .await
             .unwrap();

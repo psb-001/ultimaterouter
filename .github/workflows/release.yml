@@ -211,6 +211,7 @@ jobs:
           name: Ultimate Router ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
+          append_body: true
           files: artifacts/*
           body: |
             ## Quick Install (CLI — macOS & Linux)

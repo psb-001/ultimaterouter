@@ -17,6 +17,7 @@ mod components;
 #[cfg(target_os = "macos")]
 mod menu_bar;
 mod model_probe;
+mod quota;
 use ur_gateway::oauth;
 mod state;
 mod theme;
@@ -66,6 +67,7 @@ const SCENES: &[SceneEntry] = &[
     ("fusion", scene_fusion),
     ("logs", scene_logs),
     ("usage", scene_usage),
+    ("quotas", scene_quotas),
     ("keys", scene_keys),
     ("settings", scene_settings),
     ("palette", scene_palette),
@@ -193,6 +195,11 @@ fn scene_combos(s: &mut AppState) {
 fn scene_agents(s: &mut AppState) {
     *s = AppState::demo_seeded();
     s.page = NavPage::Agents;
+    s.select_agent("opencode");
+    if let Some(row) = s.agents.iter_mut().find(|a| a.spec.id == "opencode") {
+        row.models = vec!["openai/gpt-5.4(high)".into(), "anthropic/claude-sonnet-4-5".into()];
+    }
+    s.model_changes.entry("opencode".into()).or_default().added.push("openai/gpt-5-mini".into());
 }
 
 fn scene_fusion(s: &mut AppState) {
@@ -203,6 +210,16 @@ fn scene_fusion(s: &mut AppState) {
 fn scene_logs(s: &mut AppState) {
     *s = AppState::demo_seeded();
     s.page = NavPage::Logs;
+}
+
+fn scene_quotas(s: &mut AppState) {
+    scene_usage(s);
+    s.config.providers[0].provider_id = "chatgpt".into();
+    s.config.providers[0].label = "ChatGPT Personal".into();
+    s.config.providers[0].oauth_access_token = Some("demo-only".into());
+    s.config.providers[0].base_url_override = None;
+    s.account_quotas.insert(s.config.providers[0].id.clone(), "5h: 76% left · resets Fri 18:00  /  Week: 42% left · resets Sun 09:00 · checked 15:30".into());
+    s.page = NavPage::Quotas;
 }
 
 fn scene_usage(s: &mut AppState) {
@@ -693,6 +710,7 @@ fn page_icon(page: NavPage) -> &'static Icon {
         NavPage::Fusion => &ui_icons::BRAIN,
         NavPage::Logs => &ui_icons::BULLET_LIST,
         NavPage::Usage => &ui_icons::WINDOW_ANALYTICS,
+        NavPage::Quotas => &rune::Icon { name: "quota-gauge", view: 16.0, body: r#"<path d="M2 12a6.5 6.5 0 1 1 12 0M8 10l3-4M4 13h8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"# },
         NavPage::KeysMcp => &ui_icons::MCP,
         NavPage::Settings => &ui_icons::SETTINGS_GEAR,
     }
@@ -1406,6 +1424,7 @@ mod tests {
             "fusion",
             "logs",
             "usage",
+            "quotas",
             "keys",
             "settings",
             "palette",

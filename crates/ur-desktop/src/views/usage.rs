@@ -146,9 +146,6 @@ pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, _layer: &mut Vec<El>) -> El {
         )
         .child(col().grow(1.0).min_w(0.0).child(top_models_card(s, k, t)));
 
-    // ── Bottom Full-Width Card: Per-Account Daily Budget & Quota Meters ──────
-    let accounts_card = account_quotas_card(s, k, t);
-
     let scroll = col()
         .key("usage-scroll")
         .w_full()
@@ -160,8 +157,7 @@ pub fn view(s: &AppState, k: &Kit, t: &KumoTokens, _layer: &mut Vec<El>) -> El {
         .pb(24.0)
         .child(header)
         .child(kpi_row)
-        .child(analytics_row)
-        .child(accounts_card);
+        .child(analytics_row);
 
     col()
         .key("usage-view")
@@ -558,20 +554,184 @@ fn top_models_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
     layer_card(t, Some(card_header), body)
 }
 
-fn account_quotas_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
-    let health_by_id: HashMap<&str, &ProviderHealthSnapshot> = s
+pub fn quotas(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
+    use crate::components::{ButtonSize, kumo_secondary_button};
+    let refresh = kumo_secondary_button(
+        k,
+        t,
+        "refresh-quotas",
+        "Refresh quotas",
+        ButtonSize::Sm,
+        |st: &mut AppState| st.send_cmd(crate::state::BackendCommand::RefreshQuotas),
+    );
+    let groups = quota_groups(&s.config.providers);
+    let live = groups
+        .values()
+        .flatten()
+        .any(|a| crate::quota::supported(a));
+    let mut page = col()
+        .key("quota-tracker")
+        .w_full()
+        .gap(18.0)
+        .pb(24.0)
+        .child(section_header(
+            k,
+            t,
+            "Quota Tracker",
+            if live {
+                "Provider balances · checked every five minutes"
+            } else {
+                "Local budgets and rate limits"
+            },
+            live.then_some(refresh),
+        ));
+    if groups.is_empty() {
+        return page.child(empty_state(
+            k,
+            t,
+            "No quotas to display",
+            "Connect an account that reports a balance or set a local limit in Providers.",
+            None,
+        ));
+    }
+    let health: HashMap<_, _> = s
         .health
         .iter()
         .map(|h| (h.account_id.as_str(), h))
         .collect();
+    for (provider, accounts) in groups {
+        let name = provider_display_name(provider);
+        let count = match accounts.len() {
+            1 => "1 account".to_owned(),
+            n => format!("{n} accounts"),
+        };
+        let header = row()
+            .w_full()
+            .items_center()
+            .gap(9.0)
+            .child(provider_icon_el(k, t, provider, &name, 26.0))
+            .child(
+                text(&name)
+                    .font(ty::SECONDARY_SEMIBOLD)
+                    .color(t.text_strong)
+                    .grow(1.0)
+                    .truncate(),
+            )
+            .child(status_pill(k, t, &count, StatusTone::Neutral));
+        let mut body = col().w_full().gap(14.0);
+        for (index, a) in accounts
+            .iter()
+            .filter(|a| crate::quota::supported(a))
+            .enumerate()
+        {
+            if index > 0 {
+                body = body.child(Divider::horizontal().build(k));
+            }
+            body = body.child(provider_quota_row(s, k, t, a));
+        }
+        let limited: Vec<_> = accounts
+            .into_iter()
+            .filter(|a| has_local_limit(a))
+            .collect();
+        if !limited.is_empty() {
+            body = body.child(local_limits(k, t, &health, limited));
+        }
+        page =
+            page.child(layer_card(t, Some(header), body).key(format!("quota-provider-{provider}")));
+    }
+    page
+}
 
-    let total_daily_budget: f64 = s
-        .config
-        .providers
+fn quota_groups(
+    accounts: &[ProviderAccountConfig],
+) -> std::collections::BTreeMap<&str, Vec<&ProviderAccountConfig>> {
+    let mut groups = std::collections::BTreeMap::new();
+    for account in accounts {
+        if crate::quota::supported(account) || has_local_limit(account) {
+            groups
+                .entry(account.provider_id.as_str())
+                .or_insert_with(Vec::new)
+                .push(account);
+        }
+    }
+    groups
+}
+
+fn provider_quota_row(s: &AppState, k: &Kit, t: &KumoTokens, a: &ProviderAccountConfig) -> El {
+    let summary = s
+        .account_quotas
+        .get(&a.id)
+        .map(String::as_str)
+        .unwrap_or("Checking quota…");
+    let mut detail = col().grow(1.0).min_w(0.0).gap(5.0);
+    for line in summary.split("  /  ") {
+        if let Some((name, rest)) = line.split_once(": ")
+            && let Some((value, _)) = rest.split_once("% left")
+            && let Ok(pct) = value.parse::<f32>()
+        {
+            detail = detail.child(quota_meter(
+                k,
+                t,
+                name,
+                rest,
+                pct / 100.0,
+                if pct < 10.0 {
+                    StatusTone::Danger
+                } else {
+                    StatusTone::Success
+                },
+            ));
+        } else {
+            detail = detail.child(text(line).font(ty::SECONDARY).color(t.text_default).wrap());
+        }
+    }
+    let mut identity = col()
+        .w(192.0)
+        .gap(3.0)
+        .child(
+            text(&a.label)
+                .font(ty::SECONDARY_SEMIBOLD)
+                .color(t.text_strong)
+                .truncate(),
+        )
+        .child(
+            text(crate::quota::reference(a))
+                .font(ty::CAPTION)
+                .color(t.text_subtle),
+        );
+    if let Some(hint) = s.account_identities.get(&a.id) {
+        identity = identity.child(text(hint).font(ty::CAPTION).color(t.text_subtle).wrap());
+    }
+    row()
+        .key(format!("quota-{}", a.id))
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(identity)
+        .child(detail)
+}
+
+fn has_local_limit(a: &ProviderAccountConfig) -> bool {
+    a.enabled
+        && (a.daily_budget_usd.is_some_and(|n| n > 0.0)
+            || a.quota_rpm.is_some_and(|n| n > 0)
+            || a.quota_tpm.is_some_and(|n| n > 0))
+}
+
+fn local_limits(
+    k: &Kit,
+    t: &KumoTokens,
+    health_by_id: &HashMap<&str, &ProviderHealthSnapshot>,
+    limited: Vec<&ProviderAccountConfig>,
+) -> El {
+    let capped = limited
         .iter()
-        .filter_map(|acct| acct.daily_budget_usd)
+        .filter(|a| a.daily_budget_usd.is_some_and(|v| v > 0.0));
+    let total_daily_budget: f64 = capped.clone().filter_map(|a| a.daily_budget_usd).sum();
+    let total_daily_spend: f64 = capped
+        .filter_map(|a| health_by_id.get(a.id.as_str()))
+        .map(|h| h.daily_spend_usd.max(0.0))
         .sum();
-    let total_daily_spend: f64 = s.health.iter().map(|h| h.daily_spend_usd.max(0.0)).sum();
 
     let budget_summary = if total_daily_budget > 0.0 {
         format!(
@@ -580,7 +740,7 @@ fn account_quotas_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
             format_cost_usd(total_daily_budget)
         )
     } else {
-        format!("{} accounts configured", s.config.providers.len())
+        format!("{} with local limits", limited.len())
     };
 
     let card_header = row()
@@ -589,33 +749,19 @@ fn account_quotas_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
         .justify_between()
         .gap(8.0)
         .child(
-            text("Per-Account Daily Budget & Quota Meters")
+            text("Local budgets and rate limits")
                 .font(ty::CAPTION_SEMIBOLD)
                 .color(t.text_subtle),
         )
         .child(status_pill(k, t, &budget_summary, StatusTone::Neutral));
 
-    if s.config.providers.is_empty() {
-        return layer_card(
-            t,
-            Some(card_header),
-            empty_state(
-                k,
-                t,
-                "No provider accounts configured",
-                "Add provider credentials in the Providers view to track daily USD budgets, RPM, and TPM limits.",
-                None,
-            ),
-        );
-    }
-
-    let mut list = col().key("usage-account-quotas").w_full().gap(10.0);
-    for acct in &s.config.providers {
+    let mut list = col().w_full().gap(10.0).child(card_header);
+    for acct in limited {
         let snap = health_by_id.get(acct.id.as_str()).copied();
         list = list.child(account_quota_row(k, t, acct, snap));
     }
 
-    layer_card(t, Some(card_header), list)
+    list
 }
 
 fn account_quota_row(
@@ -744,7 +890,7 @@ fn account_quota_row(
                                 .truncate(),
                         )
                         .child(
-                            text(format!("{} · {}", acct.provider_id, acct.id))
+                            text(crate::quota::reference(acct))
                                 .font(ty::MONO_SM)
                                 .color(t.text_subtle)
                                 .truncate(),
@@ -763,7 +909,7 @@ fn account_quota_row(
     }
     if let Some(rem) = snap.and_then(|h| h.quota_remaining_pct) {
         right_pills = right_pills.child(
-            Badge::new(format!("{rem:.0}% quota left"))
+            Badge::new(format!("{rem:.0}% local headroom"))
                 .mono()
                 .variant(if rem <= 20.0 {
                     BadgeVariant::Warning
@@ -776,33 +922,39 @@ fn account_quota_row(
     right_pills = right_pills.child(status_pill(k, t, circuit_label, circuit_tone));
     top = top.child(right_pills);
 
-    let meters = row()
-        .w_full()
-        .gap(14.0)
-        .child(col().grow(1.2).min_w(0.0).child(quota_meter(
-            k,
-            t,
+    let mut meters = row().w_full().gap(14.0);
+    for (enabled, name, label, fraction, tone) in [
+        (
+            acct.daily_budget_usd.is_some_and(|v| v > 0.0),
             "Daily Budget",
-            &budget_text,
+            budget_text,
             budget_frac,
             budget_tone,
-        )))
-        .child(col().grow(1.0).min_w(0.0).child(quota_meter(
-            k,
-            t,
-            "Rate Limit (RPM)",
-            &rpm_text,
+        ),
+        (
+            acct.quota_rpm.is_some_and(|v| v > 0),
+            "RPM",
+            rpm_text,
             rpm_frac,
             rpm_tone,
-        )))
-        .child(col().grow(1.0).min_w(0.0).child(quota_meter(
-            k,
-            t,
-            "Throughput (TPM)",
-            &tpm_text,
+        ),
+        (
+            acct.quota_tpm.is_some_and(|v| v > 0),
+            "TPM",
+            tpm_text,
             tpm_frac,
             tpm_tone,
-        )));
+        ),
+    ] {
+        if enabled {
+            meters = meters.child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(quota_meter(k, t, name, &label, fraction, tone)),
+            );
+        }
+    }
 
     col()
         .key(format!("usage-account-{}", acct.id))
@@ -909,6 +1061,83 @@ mod tests {
     use super::*;
     use crate::theme::{kumo_kit, kumo_tokens};
     use rune::{Cx, Env, Runtime};
+
+    #[test]
+    fn quotas_group_interleaved_accounts_and_local_limits_by_provider() {
+        let mut state = AppState::new();
+        let account = |id: &str, provider: &str| ProviderAccountConfig {
+            id: id.into(),
+            label: "Personal".into(),
+            provider_id: provider.into(),
+            enabled: true,
+            oauth_access_token: Some("demo".into()),
+            ..Default::default()
+        };
+        state.config.providers = vec![
+            account("a", "chatgpt"),
+            account("b", "mel"),
+            account("c", "chatgpt"),
+            account("d", "opencode"),
+        ];
+        state.config.providers[0].quota_rpm = Some(10);
+        state.config.providers[1].quota_rpm = Some(20);
+        let groups = quota_groups(&state.config.providers);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups["chatgpt"]
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert_eq!(groups["mel"][0].id, "b");
+        for dark in [false, true] {
+            let mut rt = Runtime::new(
+                {
+                    let mut sample = AppState::new();
+                    sample.config.providers = state.config.providers.clone();
+                    sample
+                },
+                |s: &AppState, cx: &mut Cx<AppState>| {
+                    let dark = cx.env().system_dark;
+                    quotas(s, kumo_kit(dark), &kumo_tokens(dark))
+                },
+                (960.0, 900.0),
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            assert!(rt.duplicate_keys().is_empty());
+            for key in [
+                "quota-provider-chatgpt",
+                "quota-provider-mel",
+                "quota-a",
+                "quota-b",
+                "quota-c",
+                "usage-account-a",
+                "usage-account-b",
+            ] {
+                assert!(rt.find(key).is_some(), "{key}");
+            }
+            assert!(rt.find("quota-provider-opencode").is_none());
+        }
+    }
+
+    #[test]
+    fn local_quota_requires_an_explicit_positive_limit() {
+        let mut a = ProviderAccountConfig {
+            enabled: true,
+            provider_id: "opencode".into(),
+            ..Default::default()
+        };
+        assert!(!has_local_limit(&a));
+        a.quota_rpm = Some(0);
+        assert!(!has_local_limit(&a));
+        a.quota_tpm = Some(1000);
+        assert!(has_local_limit(&a));
+        assert!(!crate::quota::supported(&a));
+        a.enabled = false;
+        assert!(!has_local_limit(&a));
+    }
 
     #[test]
     fn usage_view_renders_seeded_and_empty_states_in_light_and_dark() {

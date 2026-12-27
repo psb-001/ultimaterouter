@@ -169,7 +169,10 @@ pub fn generate_agent_snippet(
 
     let launch_command = spec.launch_command.map(|cmd| {
         if spec.id == "pi" && clean_model.is_some() {
-            return format!("{cmd} --provider ultimate-router --model {}", shell_quote(effective_model));
+            return format!(
+                "{cmd} --provider ultimate-router --model {}",
+                shell_quote(effective_model)
+            );
         }
         if env_vars.is_empty() {
             cmd.to_string()
@@ -239,6 +242,46 @@ pub fn apply_agent_config_in_home(
     dry_run: bool,
     home_dir: &Path,
 ) -> UrResult<PatchResult> {
+    patch_in_home(
+        agent_id,
+        base_url,
+        api_key,
+        model,
+        dry_run,
+        home_dir,
+        &Default::default(),
+    )
+}
+
+pub fn apply_model_changes(
+    agent_id: &str,
+    base_url: &str,
+    api_key: &str,
+    target: &str,
+    changes: &crate::ModelChanges,
+) -> UrResult<PatchResult> {
+    let home =
+        dirs::home_dir().ok_or_else(|| UrError::config("Unable to locate home directory"))?;
+    patch_in_home(
+        agent_id,
+        base_url,
+        api_key,
+        Some(target),
+        false,
+        &home,
+        changes,
+    )
+}
+
+pub(crate) fn patch_in_home(
+    agent_id: &str,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    dry_run: bool,
+    home_dir: &Path,
+    changes: &crate::ModelChanges,
+) -> UrResult<PatchResult> {
     let spec = find_agent(agent_id)
         .ok_or_else(|| UrError::validation(format!("unknown coding agent: '{agent_id}'")))?;
 
@@ -272,9 +315,33 @@ pub fn apply_agent_config_in_home(
         None
     };
 
+    // Compose the whole edit in memory, then back up and replace the file once.
+    let mut draft = None;
+    if !changes.removed.is_empty() {
+        let raw = previous_content
+            .as_deref()
+            .ok_or_else(|| UrError::config("Configuration changed. Rescan the agent."))?;
+        draft = Some(crate::model_list::edit_list(agent_id, raw, &changes.removed)?.1);
+    }
+    for added in changes
+        .added
+        .iter()
+        .filter(|m| m.as_str() != effective_model)
+    {
+        draft = Some(
+            render_patched_config(
+                spec,
+                draft.as_deref().or(previous_content.as_deref()),
+                &endpoints,
+                Some(added),
+                added,
+            )?
+            .1,
+        );
+    }
     let (format, new_content) = render_patched_config(
         spec,
-        previous_content.as_deref(),
+        draft.as_deref().or(previous_content.as_deref()),
         &endpoints,
         clean_model,
         effective_model,
@@ -742,10 +809,11 @@ fn patch_continue_json(
     };
 
     models.retain(|item| {
-        !item
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.starts_with("Ultimate Router"))
+        item["model"] != model
+            || !item
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Ultimate Router"))
     });
     models.push(entry);
     format_json_pretty(root)
@@ -777,10 +845,11 @@ fn patch_factory_droid_json(
     };
 
     custom_models.retain(|item| {
-        !item
-            .get("model_display_name")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.starts_with("Ultimate Router"))
+        item["model"] != model
+            || !item
+                .get("model_display_name")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Ultimate Router"))
     });
     custom_models.push(entry);
     root.insert("model".into(), Value::String(model.to_string()));
@@ -804,6 +873,24 @@ fn patch_qwen_code_json(
     format_json_pretty(root)
 }
 
+// Keep the most recently saved model first for detection. Replace only
+// matching IDs (including Pi's effort alias), retaining other providers.
+fn merge_router_models(router: &mut Map<String, Value>, mut entries: Vec<Value>) {
+    if let Some(Value::Array(previous)) = router.remove("models") {
+        for item in previous {
+            if item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("ur-live-"))
+                || entries.iter().any(|new| new["id"] == item["id"])
+            {
+                continue;
+            }
+            entries.push(item);
+        }
+    }
+    router.insert("models".into(), Value::Array(entries));
+}
+
 fn patch_openclaw_json(
     existing: Option<&str>,
     endpoints: &NormalizedEndpoints,
@@ -812,20 +899,11 @@ fn patch_openclaw_json(
     let mut root = parse_json_object(existing, "~/.openclaw/openclaw.json")?;
     let models = ensure_object_field(&mut root, "models");
     let providers = ensure_object_field(models, "providers");
-    providers.insert(
-        "ultimate-router".into(),
-        json!({
-            "baseUrl": endpoints.openai,
-            "apiKey": endpoints.api_key,
-            "api": "openai-completions",
-            "models": [
-                {
-                    "id": model,
-                    "name": model,
-                }
-            ]
-        }),
-    );
+    let router = ensure_object_field(providers, "ultimate-router");
+    router.insert("baseUrl".into(), json!(endpoints.openai));
+    router.insert("apiKey".into(), json!(endpoints.api_key));
+    router.insert("api".into(), json!("openai-completions"));
+    merge_router_models(router, vec![json!({"id":model,"name":model})]);
 
     let agents = ensure_object_field(&mut root, "agents");
     let defaults = ensure_object_field(agents, "defaults");
@@ -846,16 +924,17 @@ fn patch_zed_json(
     let language_models = ensure_object_field(&mut root, "language_models");
     let openai = ensure_object_field(language_models, "openai");
     openai.insert("api_url".into(), Value::String(endpoints.openai.clone()));
-    openai.insert(
-        "available_models".into(),
-        json!([
-            {
-                "name": model,
-                "display_name": format!("Ultimate Router ({model})"),
-                "max_tokens": 128000,
-            }
-        ]),
-    );
+    let mut available = match openai.remove("available_models") {
+        Some(Value::Array(models)) => models,
+        _ => Vec::new(),
+    };
+    available.retain(|entry| entry["name"] != model);
+    available.push(json!({
+        "name": model,
+        "display_name": format!("Ultimate Router ({model})"),
+        "max_tokens": 128000,
+    }));
+    openai.insert("available_models".into(), Value::Array(available));
 
     let agent = ensure_object_field(&mut root, "agent");
     agent.insert(
@@ -944,7 +1023,10 @@ fn patch_github_copilot_json(
             }
         }
     };
-    models.retain(|item| item.get("vendor").and_then(Value::as_str) != Some("ultimate-router"));
+    models.retain(|item| {
+        item["model"] != model
+            || item.get("vendor").and_then(Value::as_str) != Some("ultimate-router")
+    });
     models.push(entry);
     format_json_pretty(root)
 }
@@ -981,15 +1063,11 @@ fn patch_pi_json(
             "thinkingLevelMap":{"minimal":null,"xhigh":"xhigh","max":"max"},
             "samplingParams":{"reasoning_effort":effort}}));
     }
-    providers.insert(
-        "ultimate-router".into(),
-        json!({
-            "baseUrl": endpoints.openai,
-            "apiKey": endpoints.api_key,
-            "api": "openai-completions",
-            "models": models
-        }),
-    );
+    let router = ensure_object_field(providers, "ultimate-router");
+    router.insert("baseUrl".into(), json!(endpoints.openai));
+    router.insert("apiKey".into(), json!(endpoints.api_key));
+    router.insert("api".into(), json!("openai-completions"));
+    merge_router_models(router, models);
     format_json_pretty(root)
 }
 
@@ -1000,21 +1078,12 @@ fn patch_crush_json(
 ) -> UrResult<String> {
     let mut root = parse_json_object(existing, "~/.config/crush/crush.json")?;
     let providers = ensure_object_field(&mut root, "providers");
-    providers.insert(
-        "ultimate-router".into(),
-        json!({
-            "type": "openai-compat",
-            "name": "Ultimate Router",
-            "base_url": endpoints.openai,
-            "api_key": endpoints.api_key,
-            "models": [
-                {
-                    "id": model,
-                    "name": model,
-                }
-            ]
-        }),
-    );
+    let router = ensure_object_field(providers, "ultimate-router");
+    router.insert("base_url".into(), json!(endpoints.openai));
+    router.insert("api_key".into(), json!(endpoints.api_key));
+    router.insert("type".into(), json!("openai-compat"));
+    router.insert("name".into(), json!("Ultimate Router"));
+    merge_router_models(router, vec![json!({"id":model,"name":model})]);
     format_json_pretty(root)
 }
 

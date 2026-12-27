@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
+- Manage models from multiple providers in one agent. Review additions and removals, undo edits and save the full list with a single backup.
+- Keep model selection in the agent by default. Live routing is optional under Configuration details.
+- Add multiple ChatGPT accounts without replacing the previous sign-in.
+- Group Quota Tracker by provider and account, with remaining balances, reset times and separate local limits where available.
+
 ## [1.1.0] - 2026-12-26
 
 - Add Mel Relay device sign-in, a searchable model catalog, automatic routing modes, streaming and tool calls.
@@ -89,7 +96,8 @@ Initial flagship release of **Ultimate Router** — a pure native Rust (Edition 
 - **Cloudflare Kumo + Emil Kowalski Design & Motion System**: 7-tier luminance surfaces in Light and Dark modes, Cobalt/Orange split brand identity, strict 400/500/600 weight discipline with tabular numerals, concentric `LayerCard` geometry, critically damped springs, and reduced-motion support.
 - **Deterministic Headless Verification**: 11 demo-seeded studio scenes (`overview`, `providers`, `routing`, `combos`, `agents`, `fusion`, `logs`, `usage`, `keys`, `settings`, `palette`) verifiable via Rune's `--tree`, `--snap`, `--crop`, `--script`, and `--tree-at` with `strict_keys(true)`.
 
-[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/psb-001/ultimaterouter/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/psb-001/ultimaterouter/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/psb-001/ultimaterouter/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/psb-001/ultimaterouter/releases/tag/v1.0.0

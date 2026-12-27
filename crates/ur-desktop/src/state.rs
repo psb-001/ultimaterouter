@@ -53,6 +53,7 @@ pub enum NavPage {
     // Group 3 — "Observability"
     Logs,
     Usage,
+    Quotas,
     // Group 4 — "Control"
     KeysMcp,
     Settings,
@@ -69,6 +70,7 @@ impl NavPage {
         Self::Fusion,
         Self::Logs,
         Self::Usage,
+        Self::Quotas,
         Self::KeysMcp,
         Self::Settings,
     ];
@@ -92,7 +94,7 @@ impl NavPage {
         match section {
             "Gateway" => &[Self::Overview, Self::Providers, Self::Routing, Self::Combos],
             "Ecosystem" => &[Self::Agents, Self::Fusion],
-            "Observability" => &[Self::Logs, Self::Usage],
+            "Observability" => &[Self::Logs, Self::Usage, Self::Quotas],
             "Control" => &[Self::KeysMcp, Self::Settings],
             _ => &[],
         }
@@ -109,6 +111,7 @@ impl NavPage {
             Self::Fusion => "fusion",
             Self::Logs => "logs",
             Self::Usage => "usage",
+            Self::Quotas => "quotas",
             Self::KeysMcp => "keys-mcp",
             Self::Settings => "settings",
         }
@@ -124,6 +127,7 @@ impl NavPage {
             "agents" | "agent" | "cli" => Some(Self::Agents),
             "fusion" | "search" | "archive" | "virtual" => Some(Self::Fusion),
             "logs" | "log" | "requests" | "inspector" => Some(Self::Logs),
+            "quota" | "quotas" => Some(Self::Quotas),
             "usage" | "analytics" | "spend" | "cost" => Some(Self::Usage),
             "keys-mcp" | "keys_mcp" | "keys" | "mcp" | "a2a" => Some(Self::KeysMcp),
             "settings" | "config" | "resilience" => Some(Self::Settings),
@@ -142,6 +146,7 @@ impl NavPage {
             Self::Fusion => "Fusion",
             Self::Logs => "Logs",
             Self::Usage => "Usage",
+            Self::Quotas => "Quota Tracker",
             Self::KeysMcp => "Keys & MCP",
             Self::Settings => "Settings",
         }
@@ -171,6 +176,7 @@ impl NavPage {
             Self::Logs => {
                 "Real-time request inspector with wire payloads, token metrics, and routing traces."
             }
+            Self::Quotas => "Account balances and reset times · refreshed every five minutes",
             Self::Usage => {
                 "Token accounting, prompt cache savings, provider spend, and 24-hour analytics."
             }
@@ -188,7 +194,7 @@ impl NavPage {
         match self {
             Self::Overview | Self::Providers | Self::Routing | Self::Combos => "Gateway",
             Self::Agents | Self::Fusion => "Ecosystem",
-            Self::Logs | Self::Usage => "Observability",
+            Self::Logs | Self::Usage | Self::Quotas => "Observability",
             Self::KeysMcp | Self::Settings => "Control",
         }
     }
@@ -204,6 +210,7 @@ impl NavPage {
             Self::Fusion => 6,
             Self::Logs => 7,
             Self::Usage => 8,
+            Self::Quotas => 11,
             Self::KeysMcp => 9,
             Self::Settings => 0,
         }
@@ -220,6 +227,7 @@ impl NavPage {
             Self::Fusion => "⌘6",
             Self::Logs => "⌘7",
             Self::Usage => "⌘8",
+            Self::Quotas => "⌘U",
             Self::KeysMcp => "⌘9",
             Self::Settings => "⌘0",
         }
@@ -236,6 +244,7 @@ impl NavPage {
             6 => Some(Self::Fusion),
             7 => Some(Self::Logs),
             8 => Some(Self::Usage),
+            11 => Some(Self::Quotas),
             9 => Some(Self::KeysMcp),
             0 | 10 => Some(Self::Settings),
             _ => None,
@@ -253,6 +262,7 @@ impl NavPage {
             '6' => Some(Self::Fusion),
             '7' => Some(Self::Logs),
             '8' => Some(Self::Usage),
+            'u' | 'U' => Some(Self::Quotas),
             '9' => Some(Self::KeysMcp),
             '0' => Some(Self::Settings),
             _ => None,
@@ -272,6 +282,7 @@ pub enum BackendCommand {
     DeleteAccount(String),
     TestAccount(String),
     RefreshProviderModels(String),
+    RefreshQuotas,
     ProbeModels { targets: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool> },
     DiscoverLocalProviders,
     SaveScenarios(ScenarioRoutingConfig),
@@ -282,6 +293,7 @@ pub enum BackendCommand {
     DeleteCombo(String),
     ApplyPreset(String),
     SetupAgent {
+        changes: ur_agents::ModelChanges,
         live: bool,
         agent_id: String,
         dry_run: bool,
@@ -305,6 +317,7 @@ pub enum BackendCommand {
         cancelled: tokio::sync::watch::Receiver<bool>,
     },
     CompleteOAuth {
+        label: String,
         provider_id: String,
         account_id: Option<String>,
         attempt: uuid::Uuid,
@@ -590,7 +603,7 @@ impl AddProviderModalState {
         let id = existing_id
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("acct-{provider_id}-{}", slugify_id(&label)));
+            .unwrap_or_else(|| format!("acct-{provider_id}-{}", uuid::Uuid::new_v4()));
 
         Ok(ProviderAccountConfig {
             id,
@@ -1111,6 +1124,8 @@ pub struct AgentRowView {
     pub binary_path: Option<String>,
     pub configured_for_ur: bool,
     pub detected_model: Option<String>,
+    pub models: Vec<String>,
+    pub live_route: bool,
     pub snippet: AgentConfigSnippet,
 }
 
@@ -1125,6 +1140,8 @@ impl AgentRowView {
             binary_path: None,
             configured_for_ur: false,
             detected_model: None,
+            models: vec![],
+            live_route: false,
             snippet,
         }
     }
@@ -1148,6 +1165,12 @@ impl AgentRowView {
             installed: detected.installed,
             binary_path,
             configured_for_ur: detected.pointed_at_router,
+            models: detected.config_path.as_deref().filter(|_| detected.pointed_at_router)
+                .map(|path| ur_agents::read_model_list(spec.id, path)).unwrap_or_default(),
+            live_route: detected.config_path.as_deref().is_some_and(|path| {
+                matches!(spec.id, "pi" | "opencode") && path.metadata().is_ok_and(|m| m.len() < 4_194_304)
+                    && std::fs::read_to_string(path).is_ok_and(|raw| raw.contains(&format!("/agent/{}/v1",spec.id)))
+            }),
             detected_model: if spec.id == "pi" {
                 detected.config_path.as_deref().and_then(|path| ur_agents::detect_pi_router_model(path, base_url))
             } else { None },
@@ -1247,6 +1270,7 @@ pub struct AppState {
     pub agent_filter: TextEdit,
     pub selected_agent_id: Option<String>,
     pub agent_model_selection: AgentModelSelection,
+    pub model_changes: HashMap<String, ur_agents::ModelChanges>,
     pub agent_drafts: HashMap<String, AgentModelSelection>,
     pub saved_agent_targets: HashMap<String, String>,
     pub last_saved_agent_model: AgentModelSelection,
@@ -1276,6 +1300,8 @@ pub struct AppState {
     pub last_test_result: Option<AccountTestBanner>,
     pub discovered_models: HashMap<String, Vec<String>>,
     pub account_efforts: HashMap<String, String>,
+    pub account_quotas: HashMap<String, String>,
+    pub account_identities: HashMap<String, String>,
 
     // ── Routing View State ──────────────────────────────────────────────────
     pub scenario_default_edit: TextEdit,
@@ -1375,6 +1401,7 @@ impl AppState {
             agent_filter: TextEdit::new(""),
             selected_agent_id: None,
             agent_model_selection: AgentModelSelection::default(),
+            model_changes: HashMap::new(),
             agent_drafts: HashMap::new(),
             saved_agent_targets: HashMap::new(),
             last_saved_agent_model: AgentModelSelection::default(),
@@ -1398,6 +1425,8 @@ impl AppState {
             last_test_result: None,
             discovered_models: HashMap::new(),
             account_efforts: HashMap::new(),
+            account_quotas: HashMap::new(),
+            account_identities: HashMap::new(),
 
             scenario_default_edit: TextEdit::new(""),
             scenario_background_edit: TextEdit::new(""),
@@ -1928,7 +1957,11 @@ impl AppState {
         if self.agent_setup_pending {
             return;
         }
+        let changes = if live || dry_run { Default::default() } else {
+            self.model_changes.get(id).cloned().unwrap_or_default()
+        };
         let cmd = BackendCommand::SetupAgent {
+            changes,
             live,
             agent_id: id.to_string(),
             dry_run,
@@ -3749,7 +3782,7 @@ mod tests {
 
     #[test]
     fn nav_page_covers_all_10_views_4_sections_and_shortcuts() {
-        assert_eq!(NavPage::ALL.len(), 10);
+        assert_eq!(NavPage::ALL.len(), 11);
         assert_eq!(NavPage::SECTIONS.len(), 4);
 
         let mut seen_ids = HashSet::new();
@@ -3777,7 +3810,7 @@ mod tests {
 
         assert_eq!(NavPage::in_section("Gateway").len(), 4);
         assert_eq!(NavPage::in_section("Ecosystem").len(), 2);
-        assert_eq!(NavPage::in_section("Observability").len(), 2);
+        assert_eq!(NavPage::in_section("Observability").len(), 3);
         assert_eq!(NavPage::in_section("Control").len(), 2);
         assert_eq!(NavPage::from_shortcut_key('1'), Some(NavPage::Overview));
         assert_eq!(NavPage::from_shortcut_key('0'), Some(NavPage::Settings));

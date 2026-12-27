@@ -40,6 +40,11 @@ pub fn inference_router() -> Router<GatewayState> {
         .route("/", get(handle_root))
         .route("/health", get(handle_health))
         // Anthropic Messages API
+        .route("/agent/{agent}/v1/messages", post(handle_anthropic_messages))
+        .route("/agent/{agent}/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .route("/agent/{agent}/v1/chat/completions", post(handle_openai_chat))
+        .route("/agent/{agent}/v1/responses", post(handle_openai_responses))
+        .route("/agent/{agent}/v1/models", get(handle_list_models))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/messages", post(handle_anthropic_messages))
         .route(

@@ -576,16 +576,27 @@ async fn handle_upsert_account(State(state): State<GatewayState>, body: Bytes) -
             .or_else(|| existing.as_ref().and_then(|e| e.daily_budget_usd)),
     };
 
-    if payload.reasoning_effort.as_deref().is_some_and(|s| !matches!(s, "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")) {
+    if payload.reasoning_effort.as_deref().is_some_and(|s| {
+        !matches!(
+            s,
+            "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        )
+    }) {
         return err_response(UrError::validation("Invalid reasoning effort"));
     }
     if let Err(err) = state.storage.upsert_provider_account(&account) {
         return err_response(err);
     }
     if let Some(level) = payload.reasoning_effort {
-        let key = format!("reasoning.account.{}",account.id);
-        let result = if level == "default" { state.storage.kv_delete(&key).map(|_| ()) } else { state.storage.kv_set(&key,&level) };
-        if let Err(err) = result { return err_response(err); }
+        let key = format!("reasoning.account.{}", account.id);
+        let result = if level == "default" {
+            state.storage.kv_delete(&key).map(|_| ())
+        } else {
+            state.storage.kv_set(&key, &level)
+        };
+        if let Err(err) = result {
+            return err_response(err);
+        }
     }
     if let Err(err) = state.reload_config() {
         return err_response(err);
@@ -1700,6 +1711,8 @@ async fn handle_list_agents(State(state): State<GatewayState>) -> Response {
 #[derive(Debug, Default, Deserialize)]
 struct AgentSetupPayload {
     #[serde(default)]
+    live: bool,
+    #[serde(default)]
     dry_run: Option<bool>,
     #[serde(default)]
     model: Option<String>,
@@ -1745,6 +1758,13 @@ async fn handle_setup_agent(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let dry_run = payload.dry_run.unwrap_or(false);
+    let live = payload.live && model.is_some_and(|m| m.contains('/'))
+        && matches!(spec.id, "pi" | "opencode" | "codex" | "claude-code");
+    let base_url = if live {
+        format!("{base_url}/agent/{}", spec.id)
+    } else {
+        base_url
+    };
 
     let snippet = match generate_agent_snippet(spec.id, &base_url, &api_key, model) {
         Ok(s) => s,
@@ -1764,6 +1784,21 @@ async fn handle_setup_agent(
 
     match apply_agent_config(spec.id, &base_url, &api_key, model, dry_run) {
         Ok(patch) => {
+            if !dry_run
+                && let Some(target) = model
+            {
+                if let Err(err) = state
+                    .storage
+                    .kv_set(&format!("desktop.agent-target.{}", spec.id), target)
+                    .and_then(|_| {
+                        state
+                            .storage
+                            .kv_set(&format!("desktop.live-route.{}", spec.id), if live { "scoped" } else { "off" })
+                    })
+                {
+                    return err_response(err);
+                }
+            }
             let target_path = patch.target_path.display().to_string();
             let msg = if dry_run {
                 format!("Dry-run preview generated for {target_path}")

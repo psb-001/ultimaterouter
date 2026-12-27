@@ -93,7 +93,12 @@ pub async fn execute_inference(state: GatewayState, req: InferenceRequest) -> Ur
 
     let requested_model = canonical.model.clone();
     // Resolve on every request, including requests from already-running clients.
-    if let Some(agent) = requested_model.strip_prefix("ur-live-") {
+    let scoped = req
+        .path
+        .strip_prefix("/agent/")
+        .and_then(|path| path.split_once('/'))
+        .map(|(agent, _)| agent);
+    if let Some(agent) = scoped.or_else(|| requested_model.strip_prefix("ur-live-")) {
         if agent.is_empty()
             || !agent
                 .bytes()
@@ -101,13 +106,19 @@ pub async fn execute_inference(state: GatewayState, req: InferenceRequest) -> Ur
         {
             return Err(UrError::validation("Invalid live agent route"));
         }
-        canonical.model = state
-            .storage
-            .kv_get(&format!("desktop.agent-target.{agent}"))?
-            .filter(|target| target.contains('/'))
-            .ok_or_else(|| {
-                UrError::validation("Save this agent's setup before using its live route")
-            })?;
+        // Clients may cache their scoped URL after returning to model selection.
+        let use_client_model = scoped.is_some()
+            && requested_model.contains('/')
+            && state.storage.kv_get(&format!("desktop.live-route.{agent}"))?.as_deref() == Some("off");
+        if !use_client_model {
+            canonical.model = state
+                .storage
+                .kv_get(&format!("desktop.agent-target.{agent}"))?
+                .filter(|target| target.contains('/'))
+                .ok_or_else(|| {
+                    UrError::validation("Save this agent's setup before using its live route")
+                })?;
+        }
     }
 
     // 2. Extract and strip <CCR-SUBAGENT-MODEL> / <UR-SUBAGENT-MODEL> tags BEFORE routing

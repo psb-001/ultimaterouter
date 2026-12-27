@@ -218,6 +218,7 @@ async fn run_bridge(
         }
     });
 
+    crate::quota::refresh(&state, &handle);
     // 4. Event loop: LiveEvent broadcast stream + BackendCommand channel + 2s LiveText ticker.
     let mut events_rx = state.events_tx.subscribe();
     let mut telemetry_tick = tokio::time::interval(TELEMETRY_TICK);
@@ -280,6 +281,7 @@ async fn run_bridge(
 
             _ = telemetry_tick.tick() => {
                 tick_count = tick_count.wrapping_add(1);
+                if tick_count.is_multiple_of(150) { crate::quota::refresh(&state, &handle); }
                 let (rps_text, tps_text) = compute_throughput_labels(&mut throughput_window);
 
                 if rps_text != last_rps_text || tps_text != last_tps_text {
@@ -613,6 +615,7 @@ async fn handle_command(
                             s.send_cmd(BackendCommand::SetAccountEffort(account.id.clone(), level));
                         }
                         s.add_provider_modal.close();
+                        s.send_cmd(BackendCommand::RefreshQuotas);
                         s.push_toast(format!("Saved {label}"), None, StatusTone::Success);
                     });
                 }
@@ -736,6 +739,7 @@ async fn handle_command(
                 handle.update(move |s, _| { s.probe_cancel = None; s.probe_status = reason; });
             });
         }
+        BackendCommand::RefreshQuotas => crate::quota::refresh(state, handle),
         BackendCommand::RefreshProviderModels(provider_id) => {
             let state = state.clone();
             let handle = handle.clone();
@@ -1009,6 +1013,7 @@ async fn handle_command(
         }
 
         BackendCommand::SetupAgent {
+            changes,
             live,
             agent_id,
             dry_run,
@@ -1016,14 +1021,14 @@ async fn handle_command(
         } => {
             let base_url = state.gateway_base_url();
             let cfg = state.current_config();
-            if let Some(target) = model.as_deref()
-                && !target.split_once('/').is_some_and(|(provider, model)| {
+            let batch = !changes.is_empty();
+            if changes.added.iter().map(String::as_str).chain(model.as_deref()).any(|target| !target.split_once('/').is_some_and(|(provider, model)| {
                     ur_providers::configured_model_providers(&cfg.providers, |a| {
                         state.discovered_models(a)
                     })
                     .iter()
                     .any(|choice| choice.id == provider && crate::views::agents::setup_target(choice, model).is_some())
-                })
+                }))
             {
                 handle.update(move |s, _| {
                     s.agent_setup_pending = false;
@@ -1045,11 +1050,14 @@ async fn handle_command(
             let api_key_for_detect = api_key.clone();
             let result_id = agent_id.clone();
             let result_model = model.clone();
-            let model = if live { Some(format!("ur-live-{agent_id}")) } else { model };
+            let base_url = if live { format!("{base_url}/agent/{agent_id}") } else { base_url };
 
             let res = tokio::task::spawn_blocking(move || {
-                let patch =
-                    apply_agent_config(&agent_id, &base_url, &api_key, model.as_deref(), dry_run);
+                let patch = if batch && let Some(target) = model.as_deref() {
+                    ur_agents::apply_model_changes(&agent_id, &base_url, &api_key, target, &changes)
+                } else {
+                    apply_agent_config(&agent_id, &base_url, &api_key, model.as_deref(), dry_run)
+                };
                 let agents = detect_agent_rows(&base_url_for_detect, &api_key_for_detect);
                 (patch, agents)
             })
@@ -1060,7 +1068,7 @@ async fn handle_command(
                     .as_deref()
                     .map(|model| {
                         save_agent_target(&state.storage, &result_id, model)?;
-                        state.storage.kv_set(&format!("desktop.live-route.{result_id}"), if live { "on" } else { "off" })
+                        state.storage.kv_set(&format!("desktop.live-route.{result_id}"), if live { "scoped" } else { "off" })
                     })
             } else {
                 None
@@ -1085,8 +1093,11 @@ async fn handle_command(
                             s.saved_agent_targets.insert(result_id.clone(), model.to_string());
                             s.remember_saved_agent_model(model);
                         }
-                        let mut message = if live && result_model.is_some() {
-                            format!("Saved {}. Select ur-live-{result_id} once (reload if needed). Later saves apply on the next request.", result_model.as_deref().unwrap_or_default())
+                        let mut message = if batch {
+                            s.model_changes.remove(&result_id);
+                            "Reload the agent to see the updated model list.".to_string()
+                        } else if live && result_model.is_some() {
+                            format!("Saved {}. Reload once to connect. Later saves take effect on the next request.", result_model.as_deref().unwrap_or_default())
                         } else {
                             format!("Saved {} to {}. Start a new agent session to use it.", result_model.as_deref().unwrap_or("the configuration"), patch.target_path.display())
                         };
@@ -1484,6 +1495,7 @@ async fn handle_command(
                                 })
                                 .cloned();
                             s.send_cmd(BackendCommand::CompleteOAuth {
+                                label: s.add_provider_modal.label_edit.text.trim().to_owned(),
                                 provider_id,
                                 account_id,
                                 attempt,
@@ -1501,6 +1513,7 @@ async fn handle_command(
         }
 
         BackendCommand::CompleteOAuth {
+            label,
             provider_id,
             account_id,
             attempt,
@@ -1513,7 +1526,7 @@ async fn handle_command(
             let Some(spec) = ProviderRegistry::global().get(&provider_id) else {
                 return;
             };
-            let id = account_id.unwrap_or_else(|| format!("acct-{}-oauth", spec.id));
+            let id = account_id.unwrap_or_else(|| format!("acct-{}-{}", spec.id, Uuid::new_v4()));
             let mut account = state
                 .storage
                 .get_provider_account(&id)
@@ -1525,9 +1538,18 @@ async fn handle_command(
                     label: format!("{} (OAuth)", spec.name),
                     ..Default::default()
                 });
+            if !label.is_empty() { account.label = label; }
             account.oauth_expires_at = None;
+            account.oauth_refresh_token = None;
+            account.extra_headers.retain(|k,_| !k.eq_ignore_ascii_case("ChatGPT-Account-Id"));
             apply_token_to_account(&mut account, &token);
-            let saved = save_provider_account(state, &account, *attached_external).await;
+            let duplicate = state.current_config().providers.iter().any(|other| {
+                other.id != account.id && other.provider_id == provider_id &&
+                (other.oauth_access_token == account.oauth_access_token || account.extra_headers.get("ChatGPT-Account-Id").is_some_and(|id| other.extra_headers.get("ChatGPT-Account-Id") == Some(id)))
+            });
+            let saved = if duplicate {
+                Err("This account is already connected. Choose a different account in the browser or reconnect the existing one.".to_string())
+            } else { save_provider_account(state, &account, *attached_external).await };
             let name = spec.name.clone();
             let snapshot = if saved.is_ok() {
                 Some(
@@ -1548,6 +1570,7 @@ async fn handle_command(
                                 s.send_cmd(BackendCommand::SetAccountEffort(account.id.clone(), level));
                             }
                             s.add_provider_modal.close();
+                            s.send_cmd(BackendCommand::RefreshQuotas);
                             s.push_toast(format!("Connected {name}"), None, StatusTone::Success);
                         }
                         Err(err) => {

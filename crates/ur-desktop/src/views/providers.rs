@@ -136,7 +136,7 @@ fn build_test_result_callout(k: &Kit, t: &KumoTokens, banner: &AccountTestBanner
 // ── 3. Configured Accounts Strip ───────────────────────────────────────────────
 
 fn build_configured_accounts_strip(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
-    let header = text("Connected providers")
+    let header = text("Connected accounts")
         .font(ty::SECONDARY_SEMIBOLD)
         .color(t.text_strong);
     let mut strip = row()
@@ -185,12 +185,22 @@ fn build_account_card(k: &Kit, t: &KumoTokens, acct: &ProviderAccountConfig) -> 
                         .min_w(0.0)
                         .child(provider_icon_el(k, t, &acct.provider_id, &acct.label, 30.0))
                         .child(
-                            text(&acct.label)
-                                .font(ty::SECONDARY_SEMIBOLD)
-                                .color(t.text_strong)
+                            col()
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .truncate(),
+                                .gap(2.0)
+                                .child(
+                                    text(&acct.label)
+                                        .font(ty::SECONDARY_SEMIBOLD)
+                                        .color(t.text_strong)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(crate::quota::reference(acct))
+                                        .font(ty::CAPTION)
+                                        .color(t.text_subtle)
+                                        .truncate(),
+                                ),
                         ),
                 )
                 .child(status_pill(
@@ -508,22 +518,26 @@ fn build_catalog_row(
             k,
             t,
             format!("providers-manage-{}", spec.id),
-            "Manage",
+            "Add account",
             ButtonSize::Sm,
             move |st: &mut AppState, tx: &mut Tx| {
                 tx.instant();
-                if let Some(existing) = st
-                    .accounts_for_provider(&provider_id_owned)
-                    .first()
-                    .copied()
-                    .cloned()
+                let index = st.accounts_for_provider(&provider_id_owned).len() + 1;
+                st.selected_provider_id = None;
+                st.add_provider_modal.open_for_spec(spec);
+                let mut index = index;
+                while st
+                    .config
+                    .providers
+                    .iter()
+                    .any(|a| a.label == format!("{} {index}", spec.name))
                 {
-                    st.selected_provider_id = Some(existing.id.clone());
-                    st.add_provider_modal.open_for_account(&existing);
-                } else if let Some(sp) = ProviderRegistry::global().get(&provider_id_owned) {
-                    st.selected_provider_id = Some(sp.id.clone());
-                    st.add_provider_modal.open_for_spec(sp);
+                    index += 1;
                 }
+                st.add_provider_modal
+                    .label_edit
+                    .replace_text(format!("{} {index}", spec.name));
+                st.add_provider_modal.advanced = true;
             },
         )
     } else {
@@ -536,7 +550,7 @@ fn build_catalog_row(
             move |st: &mut AppState, tx: &mut Tx| {
                 tx.instant();
                 if let Some(sp) = ProviderRegistry::global().get(&provider_id_owned) {
-                    st.selected_provider_id = Some(sp.id.clone());
+                    st.selected_provider_id = None;
                     st.add_provider_modal.open_for_spec(sp);
                 }
             },
@@ -690,7 +704,9 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
                 k,
                 t,
                 "provider-modal-oauth-btn",
-                if modal.provider_id == "mel" {
+                if existing_acct.is_some() {
+                    "Reconnect account"
+                } else if modal.provider_id == "mel" {
                     "Sign in with Mel"
                 } else if matches!(modal.provider_id.as_str(), "chatgpt" | "codex") {
                     "Sign in with ChatGPT"
@@ -744,7 +760,11 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
     };
 
     let api_key_field = Field::new()
-        .label(if modal.provider_id == "mel" { "Mel session token · requests may spend credits" } else { "API Key / Credential" })
+        .label(if modal.provider_id == "mel" {
+            "Mel session token · requests may spend credits"
+        } else {
+            "API Key / Credential"
+        })
         .control(
             TextInput::new(&modal.api_key_edit)
                 .label("API Key")
@@ -787,8 +807,20 @@ fn mount_provider_dialog(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec<
         .build(k)
         .key("provider-modal-models-field");
 
-    let effort = modal.effort.as_deref().or_else(|| existing_acct.and_then(|a| s.account_efforts.get(&a.id).map(String::as_str))).unwrap_or("default");
-    body = body.child(api_key_field).child(crate::components::effort_control(k,t,"connection-effort",effort,|st,level| st.add_provider_modal.effort = Some(level.into())));
+    let effort = modal
+        .effort
+        .as_deref()
+        .or_else(|| existing_acct.and_then(|a| s.account_efforts.get(&a.id).map(String::as_str)))
+        .unwrap_or("default");
+    body = body
+        .child(api_key_field)
+        .child(crate::components::effort_control(
+            k,
+            t,
+            "connection-effort",
+            effort,
+            |st, level| st.add_provider_modal.effort = Some(level.into()),
+        ));
     if modal.provider_id != "custom-openai" {
         body = body.child(row().child(kumo_ghost_button(
             k,
@@ -981,6 +1013,32 @@ mod tests {
             assert!(rt.find("providers-virtual-rows").is_some());
             assert!(rt.find("providers-test-callout").is_some());
         }
+    }
+
+    #[test]
+    fn adding_a_second_chatgpt_account_does_not_edit_the_first() {
+        let mut state = AppState::demo_seeded();
+        state.config.providers = vec![ProviderAccountConfig {
+            id: "first".into(),
+            provider_id: "chatgpt".into(),
+            label: "Personal".into(),
+            ..Default::default()
+        }];
+        state.provider_search.replace_text("chatgpt");
+        state.selected_provider_id = Some("first".into());
+        let mut rt = Runtime::new(
+            state,
+            render_providers_root,
+            (1280.0, 900.0),
+            Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+        rt.click("providers-manage-chatgpt");
+        rt.frame(0.0);
+        assert!(rt.state.selected_provider_id.is_none());
+        assert_eq!(rt.state.add_provider_modal.label_edit.text, "ChatGPT 2");
+        assert!(rt.find("provider-modal-oauth-btn").is_some());
+        assert_eq!(rt.state.config.providers[0].label, "Personal");
     }
 
     #[test]

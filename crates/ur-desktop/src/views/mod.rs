@@ -35,6 +35,7 @@ pub fn render_active_page(s: &AppState, k: &Kit, t: &KumoTokens, layer: &mut Vec
         NavPage::Agents => padded_split_host("page-wrap-agents", agents::view(s, k, t, layer)),
         NavPage::Fusion => padded_scroll_host("page-wrap-fusion", fusion::view(s, k, t, layer)),
         NavPage::Logs => padded_split_host("page-wrap-logs", logs::view(s, k, t, layer)),
+        NavPage::Quotas => padded_scroll_host("page-wrap-quotas", usage::quotas(s, k, t)),
         NavPage::Usage => padded_scroll_host("page-wrap-usage", usage::view(s, k, t, layer)),
         NavPage::KeysMcp => {
             padded_scroll_host("page-wrap-keys-mcp", keys_mcp::view(s, k, t, layer))
