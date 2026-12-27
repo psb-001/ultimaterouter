@@ -1365,25 +1365,42 @@ async fn cmd_providers(command: ProvidersCommand) -> Result<()> {
                     if OAuthLoginFlow::for_provider(spec) != Some(OAuthLoginFlow::Browser) {
                         bail!("{} has no configured browser sign-in flow", spec.name);
                     }
-                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .build()?;
                     let token = ur_gateway::oauth::browser_login(&client, spec, &redirect, |url| {
                         println!("Open this URL to sign in to {}:\n{url}", spec.name);
-                    }).await?;
+                    })
+                    .await?;
                     let store = open_storage()?;
                     let id = format!("{}-oauth", spec.id);
-                    let mut account = store.get_provider_account(&id)?.unwrap_or_else(|| ProviderAccountConfig {
-                        id, provider_id: spec.id.clone(), label: format!("{} (OAuth)", spec.name), enabled: true, ..Default::default()
-                    });
-                    if account.provider_id != spec.id { bail!("OAuth account ID already belongs to another provider"); }
+                    let mut account =
+                        store
+                            .get_provider_account(&id)?
+                            .unwrap_or_else(|| ProviderAccountConfig {
+                                id,
+                                provider_id: spec.id.clone(),
+                                label: format!("{} (OAuth)", spec.name),
+                                enabled: true,
+                                ..Default::default()
+                            });
+                    if account.provider_id != spec.id {
+                        bail!("OAuth account ID already belongs to another provider");
+                    }
                     account.oauth_refresh_token = None;
                     account.oauth_expires_at = None;
                     apply_token_to_account(&mut account, &token);
                     store.upsert_provider_account(&account)?;
-                    println!("Saved OAuth account '{}' into encrypted storage.", account.id);
+                    println!(
+                        "Saved OAuth account '{}' into encrypted storage.",
+                        account.id
+                    );
                     return Ok(());
                 }
                 let pkce = build_pkce_authorize_url(spec, &redirect)?;
-                println!("Preview only: run with --poll to receive the callback and save the account.");
+                println!(
+                    "Preview only: run with --poll to receive the callback and save the account."
+                );
 
                 println!(
                     "OAuth 2.0 PKCE (RFC 7636 S256) — {} ({})",

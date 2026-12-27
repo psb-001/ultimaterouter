@@ -112,7 +112,10 @@ pub fn resolve_agent_config_path(spec: &AgentSpec, home_dir: &Path) -> Option<Pa
     // Platform-native overrides for VS Code Copilot & Claude Cowork (3p)
     match spec.id {
         "pi" if dirs::home_dir().as_deref() == Some(home_dir) => {
-            if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
                 return Some(dir.join("models.json"));
             }
         }
@@ -248,7 +251,8 @@ fn detect_binary(spec: &AgentSpec, home_dir: &Path, check_system_paths: bool) ->
     ];
     #[cfg(unix)]
     if check_system_paths {
-        local_bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+        local_bin_dirs
+            .extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
     }
     #[cfg(not(unix))]
     let _ = &mut local_bin_dirs;
@@ -280,15 +284,20 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
-    path.is_file() && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-        ["exe", "com", "bat", "cmd"].iter().any(|suffix| ext.eq_ignore_ascii_case(suffix))
-    })
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["exe", "com", "bat", "cmd"]
+                    .iter()
+                    .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+            })
 }
 
 fn has_app_executable(bundle: &Path) -> bool {
-    fs::read_dir(bundle.join("Contents/MacOS")).is_ok_and(|files| {
-        files.flatten().any(|entry| is_executable(&entry.path()))
-    })
+    fs::read_dir(bundle.join("Contents/MacOS"))
+        .is_ok_and(|files| files.flatten().any(|entry| is_executable(&entry.path())))
 }
 
 fn detect_desktop_app(
@@ -352,18 +361,28 @@ fn detect_desktop_app(
         for candidate in linux_candidates {
             let valid = if candidate.extension().is_some_and(|ext| ext == "desktop") {
                 fs::read_to_string(&candidate).ok().is_some_and(|data| {
-                    data.lines().find_map(|line| line.strip_prefix("Exec="))
+                    data.lines()
+                        .find_map(|line| line.strip_prefix("Exec="))
                         .and_then(|command| {
                             let command = command.trim_start();
                             if let Some(quoted) = command.strip_prefix('"') {
                                 quoted.split_once('"').map(|(path, _)| path)
-                            } else { command.split_whitespace().next() }
-                        }).is_some_and(|exe| {
+                            } else {
+                                command.split_whitespace().next()
+                            }
+                        })
+                        .is_some_and(|exe| {
                             let path = Path::new(exe);
-                            if path.is_absolute() { is_executable(path) } else { which::which(exe).is_ok() }
+                            if path.is_absolute() {
+                                is_executable(path)
+                            } else {
+                                which::which(exe).is_ok()
+                            }
                         })
                 })
-            } else { is_executable(&candidate) };
+            } else {
+                is_executable(&candidate)
+            };
             if valid {
                 return Some(candidate);
             }
@@ -376,10 +395,15 @@ fn detect_desktop_app(
             for app in app_names {
                 let stem = app.trim_end_matches(".app");
                 let candidate = PathBuf::from(&local_app_data).join("Programs").join(stem);
-                if fs::read_dir(&candidate).is_ok_and(|entries| entries.flatten().any(|entry| {
-                    entry.file_name().to_string_lossy().eq_ignore_ascii_case(&format!("{stem}.exe"))
-                        && is_executable(&entry.path())
-                })) {
+                if fs::read_dir(&candidate).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&format!("{stem}.exe"))
+                            && is_executable(&entry.path())
+                    })
+                }) {
                     return Some(candidate);
                 }
             }
@@ -400,11 +424,18 @@ fn detect_editor_extension(id: &str, home_dir: &Path) -> Option<PathBuf> {
         _ => return None,
     };
     for editor in [".vscode", ".vscode-insiders", ".cursor", ".windsurf"] {
-        let Ok(entries) = fs::read_dir(home_dir.join(editor).join("extensions")) else { continue };
+        let Ok(entries) = fs::read_dir(home_dir.join(editor).join("extensions")) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if ids.iter().any(|id| name == *id || name.strip_prefix(id).is_some_and(|suffix| suffix.starts_with('-')))
-                && entry.path().join("package.json").is_file() {
+            if ids.iter().any(|id| {
+                name == *id
+                    || name
+                        .strip_prefix(id)
+                        .is_some_and(|suffix| suffix.starts_with('-'))
+            }) && entry.path().join("package.json").is_file()
+            {
                 return Some(entry.path());
             }
         }
@@ -419,7 +450,10 @@ pub fn detect_pi_router_model(path: &Path, gateway_base_url: &str) -> Option<Str
     }
     let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
     let provider = value.pointer("/providers/ultimate-router")?;
-    if !url_matches_gateway(provider["baseUrl"].as_str()?, &gateway_match_variants(gateway_base_url)) {
+    if !url_matches_gateway(
+        provider["baseUrl"].as_str()?,
+        &gateway_match_variants(gateway_base_url),
+    ) {
         return None;
     }
     let models = provider["models"].as_array()?;

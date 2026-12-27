@@ -317,26 +317,62 @@ pub fn kumo_secondary_button<M>(
 }
 
 /// Cloudflare Kumo ghost button (transparent at rest, subtle `t.tint` fill on hover).
-pub fn effort_control(k: &Kit, t: &KumoTokens, key: &'static str, current: &str, update: impl Fn(&mut crate::state::AppState, &'static str) + 'static) -> El {
-    let levels = ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"];
+pub fn effort_control(
+    k: &Kit,
+    t: &KumoTokens,
+    key: &'static str,
+    current: &str,
+    update: impl Fn(&mut crate::state::AppState, &'static str) + 'static,
+) -> El {
+    let levels = [
+        "default", "low", "medium", "high", "xhigh", "max", "ultra", "none",
+    ];
     let index = levels.iter().position(|&v| v == current).unwrap_or(0);
     let next = levels[(index + 1) % levels.len()];
-    kumo_ghost_button(k,t,key,&format!("Effort: {}  ›",levels[index]),ButtonSize::Sm,move |st: &mut crate::state::AppState| update(st,next))
+    kumo_ghost_button(
+        k,
+        t,
+        key,
+        &format!("Effort: {}  ›", levels[index]),
+        ButtonSize::Sm,
+        move |st: &mut crate::state::AppState| update(st, next),
+    )
 }
 
-pub fn target_effort(k: &Kit, t: &KumoTokens, key: &'static str, value: &str, edit: fn(&mut crate::state::AppState) -> &mut rune::TextEdit) -> El {
+pub fn target_effort(
+    k: &Kit,
+    t: &KumoTokens,
+    key: &'static str,
+    value: &str,
+    edit: fn(&mut crate::state::AppState) -> &mut rune::TextEdit,
+) -> El {
     fn split(value: &str) -> (&str, &str) {
-        if let Some((base, level)) = value.trim().strip_suffix(')').and_then(|v| v.rsplit_once('('))
-            && level.parse::<ur_core::ThinkingLevel>().is_ok() { return (base, level); }
+        if let Some((base, level)) = value
+            .trim()
+            .strip_suffix(')')
+            .and_then(|v| v.rsplit_once('('))
+            && level.parse::<ur_core::ThinkingLevel>().is_ok()
+        {
+            return (base, level);
+        }
         (value.trim(), "default")
     }
     let current = split(value.lines().next().unwrap_or_default()).1;
-    effort_control(k,t,key,current,move |st, level| {
+    effort_control(k, t, key, current, move |st, level| {
         let field = edit(st);
-        let updated = field.text.lines().map(|line| {
-            let base = split(line).0;
-            if level == "default" || base.is_empty() { base.to_owned() } else { format!("{base}({level})") }
-        }).collect::<Vec<_>>().join("\n");
+        let updated = field
+            .text
+            .lines()
+            .map(|line| {
+                let base = split(line).0;
+                if level == "default" || base.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!("{base}({level})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         field.replace_text(updated);
     })
 }

@@ -220,15 +220,19 @@ impl GatewayState {
         }
     }
 
+    pub(crate) fn local_listener(&self) -> bool {
+        self.bound_addr
+            .read()
+            .is_some_and(|addr| addr.ip().is_loopback())
+    }
+
     /// Return the effective HTTP base URL for this gateway (e.g., `http://127.0.0.1:3456`).
     pub fn gateway_base_url(&self) -> String {
         if let Some(addr) = *self.bound_addr.read() {
-            let host = if addr.ip().is_unspecified() {
-                "127.0.0.1".to_string()
-            } else {
-                addr.ip().to_string()
-            };
-            format!("http://{host}:{}", addr.port())
+            if addr.ip().is_unspecified() {
+                return format!("http://127.0.0.1:{}", addr.port());
+            }
+            format!("http://{addr}")
         } else {
             let cfg = self.current_config();
             let host = if cfg.server.host == "0.0.0.0" || cfg.server.host == "::" {
@@ -236,6 +240,9 @@ impl GatewayState {
             } else {
                 cfg.server.host.as_str()
             };
+            if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                return format!("http://[{ip}]:{}", cfg.server.port);
+            }
             format!("http://{host}:{}", cfg.server.port)
         }
     }
@@ -318,7 +325,7 @@ impl GatewayState {
 
     /// Enforce an issued [`ApiKeyPolicy`]'s allowed models, allowed providers, RPM limit,
     /// and daily USD budget cap.
-    pub fn check_api_key_policy(
+    pub(crate) fn check_destination(
         &self,
         policy: &ApiKeyPolicy,
         model: &str,
@@ -366,7 +373,21 @@ impl GatewayState {
             }
         }
 
-        // 3. Per-key RPM limit check (sliding 60-second window)
+        Ok(())
+    }
+
+    pub fn check_api_key_policy(
+        &self,
+        policy: &ApiKeyPolicy,
+        model: &str,
+        provider: Option<&str>,
+    ) -> UrResult<()> {
+        self.check_destination(policy, model, provider)?;
+        self.check_request_limits(policy)
+    }
+
+    pub(crate) fn check_request_limits(&self, policy: &ApiKeyPolicy) -> UrResult<()> {
+        // Per-key RPM limit check (sliding 60-second window)
         if let Some(rpm_limit) = policy.rpm_limit
             && rpm_limit > 0
         {
@@ -413,13 +434,7 @@ impl GatewayState {
                     .map(|(_, s)| *s)
                     .unwrap_or(0.0)
             };
-            let stored_spend = self
-                .storage
-                .get_api_key(&policy.id)
-                .ok()
-                .flatten()
-                .map(|r| r.total_cost_usd)
-                .unwrap_or(0.0);
+            let stored_spend = self.storage.api_key_spend_today(&policy.id)?;
             let effective_spend = in_mem_spend.max(stored_spend);
             if effective_spend >= daily_cap {
                 return Err(UrError::quota_exceeded(format!(
@@ -492,7 +507,7 @@ pub async fn start_server(
     port: u16,
 ) -> UrResult<RunningServer> {
     let bind_addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&bind_addr)
+    let listener = TcpListener::bind((host.trim_matches(['[', ']']), port))
         .await
         .map_err(|e| UrError::config(format!("failed to bind gateway to '{bind_addr}': {e}")))?;
 
@@ -510,15 +525,18 @@ pub async fn start_server(
     tracing::info!(%addr, "Ultimate Router gateway listening");
 
     let join_handle = tokio::spawn(async move {
-        let serve_res = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
+        let serve_res = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
                 }
-            })
-            .await;
+            }
+        })
+        .await;
 
         serve_res.map_err(|e| UrError::internal(format!("gateway HTTP server error: {e}")))
     });

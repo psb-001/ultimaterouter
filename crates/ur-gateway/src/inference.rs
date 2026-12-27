@@ -105,13 +105,8 @@ pub fn authenticate_request(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let has_active_client_keys = state
-        .storage
-        .list_api_keys()
-        .map(|keys| keys.iter().any(|rec| rec.policy.enabled))
-        .unwrap_or(false);
-
-    if server_key.is_none() && !has_active_client_keys {
+    // A disabled key must not turn off authentication. Never fail open on a storage error.
+    if server_key.is_none() && state.local_listener() && !state.storage.has_client_keys()? {
         return Ok(None);
     }
 
@@ -790,15 +785,33 @@ async fn handle_images_generations(
     .await
 }
 
+fn specialty_policy(
+    state: &GatewayState,
+    policy: Option<&ApiKeyPolicy>,
+    provider: &str,
+    model: &str,
+) -> UrResult<()> {
+    if let Some(key) = policy {
+        if key.daily_budget_usd.is_some() || (model.is_empty() && !key.allowed_models.is_empty()) {
+            return Err(UrError::unauthorized(
+                "Cannot enforce this key's limits for this endpoint",
+            ));
+        }
+        state.check_api_key_policy(key, model, Some(provider))?;
+    }
+    Ok(())
+}
+
 async fn handle_audio_speech(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Query(query): Query<InferenceQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(err) = authenticate_request(&state, &headers, query.key.as_deref()) {
-        return error_response_for_format(WireFormat::OpenAiChat, err);
-    }
+    let policy = match authenticate_request(&state, &headers, query.key.as_deref()) {
+        Ok(policy) => policy,
+        Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
+    };
 
     let model_str = body.get("model").and_then(Value::as_str).unwrap_or("");
     let (spec, account, clean_model) = match select_specialty_provider(
@@ -810,6 +823,10 @@ async fn handle_audio_speech(
         Ok(found) => found,
         Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
     };
+
+    if let Err(err) = specialty_policy(&state, policy.as_ref(), &spec.id, &clean_model) {
+        return error_response_for_format(WireFormat::OpenAiChat, err);
+    }
 
     let mut outbound = body;
     if let Some(obj) = outbound.as_object_mut()
@@ -853,9 +870,10 @@ async fn handle_audio_transcriptions(
     Query(query): Query<InferenceQuery>,
     body_bytes: Bytes,
 ) -> Response {
-    if let Err(err) = authenticate_request(&state, &headers, query.key.as_deref()) {
-        return error_response_for_format(WireFormat::OpenAiChat, err);
-    }
+    let policy = match authenticate_request(&state, &headers, query.key.as_deref()) {
+        Ok(policy) => policy,
+        Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
+    };
 
     let (spec, account, _) = match select_specialty_provider(
         &state,
@@ -866,6 +884,10 @@ async fn handle_audio_transcriptions(
         Ok(found) => found,
         Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
     };
+
+    if let Err(err) = specialty_policy(&state, policy.as_ref(), &spec.id, "") {
+        return error_response_for_format(WireFormat::OpenAiChat, err);
+    }
 
     let url = match build_specialty_url(&spec, &account, "/audio/transcriptions") {
         Ok(u) => u,
@@ -925,9 +947,10 @@ async fn handle_search(
     Query(query): Query<InferenceQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(err) = authenticate_request(&state, &headers, query.key.as_deref()) {
-        return error_response_for_format(WireFormat::OpenAiChat, err);
-    }
+    let policy = match authenticate_request(&state, &headers, query.key.as_deref()) {
+        Ok(policy) => policy,
+        Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
+    };
 
     let cfg = state.current_config();
     let preferred_provider = body
@@ -978,6 +1001,10 @@ async fn handle_search(
         }
     };
 
+    if let Err(err) = specialty_policy(&state, policy.as_ref(), &spec.id, "search") {
+        return error_response_for_format(WireFormat::OpenAiChat, err);
+    }
+
     if account.api_key.is_none() && cfg.virtual_models.web_search_api_key.is_some() {
         account.api_key = cfg.virtual_models.web_search_api_key.clone();
     }
@@ -1021,9 +1048,10 @@ async fn proxy_specialty_json(
     endpoint_suffix: &str,
     fallback_providers: &[&str],
 ) -> Response {
-    if let Err(err) = authenticate_request(&state, &headers, query.key.as_deref()) {
-        return error_response_for_format(WireFormat::OpenAiChat, err);
-    }
+    let policy = match authenticate_request(&state, &headers, query.key.as_deref()) {
+        Ok(policy) => policy,
+        Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
+    };
 
     let model_str = body
         .get("model")
@@ -1036,6 +1064,10 @@ async fn proxy_specialty_json(
             Ok(found) => found,
             Err(err) => return error_response_for_format(WireFormat::OpenAiChat, err),
         };
+
+    if let Err(err) = specialty_policy(&state, policy.as_ref(), &spec.id, &clean_model) {
+        return error_response_for_format(WireFormat::OpenAiChat, err);
+    }
 
     if let Some(obj) = body.as_object_mut()
         && !clean_model.is_empty()

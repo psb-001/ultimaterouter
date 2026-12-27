@@ -15,7 +15,7 @@
 class UltimateRouter < Formula
   desc "Native Rust LLM routing gateway, protocol translator, and coding-agent CLI"
   homepage "https://github.com/psb-001/ultimaterouter"
-  version "1.2.0"
+  version "1.2.1"
   license "MIT"
 
   livecheck do
@@ -26,12 +26,12 @@ class UltimateRouter < Formula
   on_macos do
     on_arm do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "0f925b45179357cd847b379f4850e304aba4083ae356d0f6a80bc46e4a015a7e"
+      sha256 "e7fc7bf37ff51901a50d41c8237f67636e804b6c86a318007f0dca49a875700d"
     end
 
     on_intel do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-x86_64-apple-darwin.tar.gz"
-      # Placeholder: pending cross-platform CI build for v1.2.0
+      # Placeholder: pending cross-platform CI build for v1.2.1
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
@@ -39,13 +39,13 @@ class UltimateRouter < Formula
   on_linux do
     on_arm do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-aarch64-unknown-linux-gnu.tar.gz"
-      # Placeholder: pending cross-platform CI build for v1.2.0
+      # Placeholder: pending cross-platform CI build for v1.2.1
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
 
     on_intel do
       url "https://github.com/psb-001/ultimaterouter/releases/download/v#{version}/ultimate-router-cli-x86_64-unknown-linux-gnu.tar.gz"
-      # Placeholder: pending cross-platform CI build for v1.2.0
+      # Placeholder: pending cross-platform CI build for v1.2.1
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end

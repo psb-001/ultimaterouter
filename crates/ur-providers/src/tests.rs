@@ -1268,3 +1268,21 @@ async fn local_discovery_probes_ollama_and_lm_studio_endpoints() {
     );
     assert_eq!(lm.discovered_models, vec!["qwen2.5-coder-32b-instruct"]);
 }
+
+#[test]
+fn model_choices_keep_first_seen_order_across_accounts() {
+    let account = ProviderAccountConfig {
+        provider_id: "custom-ordered".into(),
+        enabled: true,
+        models: vec![" b ".into(), "a".into(), "b".into()],
+        ..Default::default()
+    };
+    let mut second = account.clone();
+    second.models = vec!["*".into(), "c".into()];
+    let choices = crate::configured_model_providers(&[account, second], |_| {
+        Some(vec!["a".into(), "d".into(), " b".into()])
+    });
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].models, ["b", "a", "c", "d"]);
+    assert!(choices[0].accepts_custom_model);
+}

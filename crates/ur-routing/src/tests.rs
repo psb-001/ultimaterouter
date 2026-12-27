@@ -1956,3 +1956,29 @@ async fn route_async_precedence_subagent_beats_custom_router_beats_rules() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repeated_regex_rules_respect_flags_and_reject_invalid_patterns() {
+    let ctx = RouteContext {
+        model: "Mel/auto".into(),
+        ..Default::default()
+    };
+    let mut condition = RuleCondition {
+        field: "model".into(),
+        operator: RuleOperator::Regex,
+        value: json!("^mel/"),
+        case_insensitive: true,
+    };
+    for insensitive in [true, false, true, false] {
+        condition.case_insensitive = insensitive;
+        assert_eq!(evaluate_condition(&condition, &ctx), insensitive);
+    }
+    condition.value = json!("[");
+    assert!(!evaluate_condition(&condition, &ctx));
+    for n in 0..40 {
+        condition.value = json!(format!("^Mel/(auto|{n})$"));
+        assert!(evaluate_condition(&condition, &ctx));
+    }
+    condition.value = json!("^mel/");
+    assert!(!evaluate_condition(&condition, &ctx));
+}

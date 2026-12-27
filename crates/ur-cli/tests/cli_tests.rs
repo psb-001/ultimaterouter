@@ -1210,11 +1210,35 @@ fn cli_daemon_start_status_and_stop_lifecycle() {
     let _cleanup = StopDaemonOnDrop(&home);
     let port_str = port.to_string();
 
-    // Start background daemon on an ephemeral port
-    let start_out = assert_ok(&run_ur(
-        &home,
-        &["start", "--host", "127.0.0.1", "--port", &port_str],
-    ));
+    // A detached child can inherit pipe handles on Windows. Capture the launcher
+    // in files so reading its output never waits for the daemon to stop.
+    let stdout = home.path().join("start.stdout");
+    let stderr = home.path().join("start.stderr");
+    let mut launcher = Command::new(ur_bin())
+        .args(["start", "--host", "127.0.0.1", "--port", &port_str])
+        .env("ULTIMATE_ROUTER_HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = launcher.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = launcher.kill();
+            let _ = launcher.wait();
+            panic!("daemon launcher timed out after 30 seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let start_out = assert_ok(&Output {
+        status,
+        stdout: fs::read(stdout).unwrap(),
+        stderr: fs::read(stderr).unwrap(),
+    });
     assert!(start_out.contains("Ultimate Router daemon started"));
     assert!(start_out.contains(&format!("http://127.0.0.1:{port}")));
 

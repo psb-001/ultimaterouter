@@ -258,6 +258,7 @@ pub fn apply_model_changes(
     base_url: &str,
     api_key: &str,
     target: &str,
+    dry_run: bool,
     changes: &crate::ModelChanges,
 ) -> UrResult<PatchResult> {
     let home =
@@ -267,7 +268,7 @@ pub fn apply_model_changes(
         base_url,
         api_key,
         Some(target),
-        false,
+        dry_run,
         &home,
         changes,
     )
@@ -923,11 +924,27 @@ fn patch_zed_json(
     let mut root = parse_json_object(existing, "~/.config/zed/settings.json")?;
     let language_models = ensure_object_field(&mut root, "language_models");
     let openai = ensure_object_field(language_models, "openai");
+    if !openai.is_empty()
+        && openai.get("api_url").and_then(Value::as_str) != Some(endpoints.openai.as_str())
+    {
+        return Err(UrError::config(
+            "Zed already has OpenAI settings for another endpoint. Configure a separate provider in Zed to keep those settings.",
+        ));
+    }
     openai.insert("api_url".into(), Value::String(endpoints.openai.clone()));
     let mut available = match openai.remove("available_models") {
         Some(Value::Array(models)) => models,
-        _ => Vec::new(),
+        None => Vec::new(),
+        _ => return Err(UrError::config("Zed available_models must be an array")),
     };
+    if available
+        .iter()
+        .any(|entry| entry["name"] == model && crate::model_list::owned_id("zed", entry).is_none())
+    {
+        return Err(UrError::config(
+            "This model name is already in use by a different Zed configuration.",
+        ));
+    }
     available.retain(|entry| entry["name"] != model);
     available.push(json!({
         "name": model,

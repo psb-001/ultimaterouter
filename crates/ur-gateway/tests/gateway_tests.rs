@@ -104,6 +104,9 @@ async fn start_mock_upstream() -> RunningMockUpstream {
             assert_eq!(body["store"], false);
             assert!(body["instructions"].is_string());
             assert!(body.get("max_output_tokens").is_none());
+            if body.to_string().contains("policy-fixture") {
+                return ([("content-type", "text/event-stream")], "event: error\ndata: {\"type\":\"error\",\"code\":\"cyber_policy\",\"message\":\"private fixture text\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"output\":[]}}\n\n".to_owned());
+            }
             let event = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}});
             ([("content-type", "text/event-stream")], format!("event: response.completed\ndata: {event}\n\n"))
         }))
@@ -167,6 +170,9 @@ async fn mock_openai_chat(
         .to_string();
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
+    if model == "stream-error-fixture" {
+        return ([("content-type", "text/event-stream")], "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"error\":{\"message\":\"fixture failure\"}}\n\n").into_response();
+    }
     if is_stream {
         let chunk1 = json!({
             "id": "chatcmpl-mock-1",
@@ -511,8 +517,15 @@ async fn mel_auto_and_pinned_model_support_streaming_and_json() {
         .refresh_provider_models(&state.current_config().providers[0])
         .await;
     assert!(probe.ok, "{}", probe.message);
-    state.storage.kv_set("reasoning.account.mel-test", "medium").unwrap();
-    for (model, stream) in [("mel/auto-genius", false), ("mel/fixture-model", true), ("mel/gpt-6.2-sol(xhigh)", false)] {
+    state
+        .storage
+        .kv_set("reasoning.account.mel-test", "medium")
+        .unwrap();
+    for (model, stream) in [
+        ("mel/auto-genius", false),
+        ("mel/fixture-model", true),
+        ("mel/gpt-6.2-sol(xhigh)", false),
+    ] {
         let response = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":model,"stream":stream,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"sample","parameters":{"type":"object"}}}]})).send().await.unwrap();
         let text = response.text().await.unwrap();
         assert!(text.contains("Mel reply"), "{text}");
@@ -528,16 +541,30 @@ async fn agent_can_switch_providers_even_with_an_old_live_target() {
     let mut cfg = UltimateConfig::default();
     for provider in ["openai", "groq"] {
         cfg.providers.push(make_account(
-            &format!("{provider}-test"), provider,
+            &format!("{provider}-test"),
+            provider,
             &format!("{}/v1", upstream.base_url()),
-            WireFormat::OpenAiChat, "fixture", vec![],
+            WireFormat::OpenAiChat,
+            "fixture",
+            vec![],
         ));
     }
     let (server, state, url) = spawn_gateway(cfg).await;
-    state.storage.kv_set("desktop.agent-target.pi", "openai/old").unwrap();
+    state
+        .storage
+        .kv_set("desktop.agent-target.pi", "openai/old")
+        .unwrap();
     let client = reqwest::Client::new();
-    state.storage.kv_set("desktop.live-route.pi", "off").unwrap();
-    for (prefix, provider) in [("", "openai"), ("", "groq"), ("/agent/pi", "openai"), ("/agent/pi", "groq")] {
+    state
+        .storage
+        .kv_set("desktop.live-route.pi", "off")
+        .unwrap();
+    for (prefix, provider) in [
+        ("", "openai"),
+        ("", "groq"),
+        ("/agent/pi", "openai"),
+        ("/agent/pi", "groq"),
+    ] {
         let response = client.post(format!("{url}{prefix}/v1/chat/completions"))
             .json(&json!({"model":format!("{provider}/shared"),"messages":[{"role":"user","content":"hello"}]}))
             .send().await.unwrap();
@@ -598,6 +625,13 @@ async fn codex_stream_is_collected_for_nonstreaming_chat() {
     let response = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":"codex/gpt-5.4", "messages":[{"role":"user","content":"hello"}], "max_tokens":32})).send().await.unwrap();
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "OK", "{body}");
+    for stream in [false, true] {
+        let blocked = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":"codex/gpt-5.4", "stream":stream, "messages":[{"role":"user","content":"policy-fixture"}]})).send().await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+        let error = blocked.text().await.unwrap();
+        assert!(error.contains("cyber_policy"), "{error}");
+        assert!(!error.contains("private fixture text"));
+    }
     server.stop().await.unwrap();
     upstream.stop();
 }
@@ -908,8 +942,25 @@ async fn combo_failover_primary_500_to_healthy_secondary() {
     let (server, state, gw_url) = spawn_gateway(cfg).await;
     let client = reqwest::Client::new();
 
+    let key = "fixture-primary-only";
+    let mut policy = ur_core::ApiKeyPolicy::new_from_secret("test", key);
+    policy.allowed_providers = vec!["primary-broken".into()];
+    state.storage.upsert_api_key(&policy).unwrap();
+    let denied = client
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"resilient-combo","messages":[{"role":"user","content":"test"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert!(upstream.state.take_captured().is_empty());
+    policy.allowed_providers.push("secondary-ok".into());
+    policy.rpm_limit = Some(1);
+    state.storage.upsert_api_key(&policy).unwrap();
     let resp = client
         .post(format!("{gw_url}/v1/chat/completions"))
+        .bearer_auth(key)
         .json(&json!({
             "model": "resilient-combo",
             "messages": [{ "role": "user", "content": "Trigger failover" }]
@@ -1756,4 +1807,193 @@ async fn fusion_panel_judge_and_pipeline_stage_chaining() {
 
     server.stop().await.expect("stop gateway");
     upstream.stop();
+}
+
+#[tokio::test]
+async fn release_agent_responses_only_return_public_metadata() {
+    let mut config = UltimateConfig::default();
+    let marker = "fixture-private-agent-secret";
+    config.server.api_key = Some(marker.into());
+    let (server, _, url) = spawn_gateway(config).await;
+    let client = reqwest::Client::new();
+    let agents = client
+        .get(format!("{url}/api/v1/agents"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!agents.contains(marker));
+    assert!(!agents.contains("detected_base_url"));
+    let setup: Value = client
+        .post(format!("{url}/api/v1/agents/pi/setup"))
+        .json(&json!({"dry_run":true,"model":"mel/auto"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!setup.to_string().contains(marker));
+    assert_eq!(setup["patch"]["dry_run"], true);
+    for field in ["new_content", "previous_content"] {
+        assert!(setup["patch"].get(field).is_none());
+    }
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_local_console_enforces_same_origin() {
+    let (server, _, url) = spawn_gateway(UltimateConfig::default()).await;
+    let client = reqwest::Client::new();
+    for (origin, expected) in [
+        (&url[..], StatusCode::OK),
+        ("https://other.invalid", StatusCode::FORBIDDEN),
+        ("null", StatusCode::FORBIDDEN),
+    ] {
+        let r = client
+            .get(format!("{url}/api/v1/status"))
+            .header("origin", origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected);
+    }
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_disabled_key_does_not_open_gateway() {
+    let (server, state, url) = spawn_gateway(UltimateConfig::default()).await;
+    let mut policy = ur_core::ApiKeyPolicy::new_from_secret("test", "fixture-test-secret");
+    policy.enabled = false;
+    state.storage.upsert_api_key(&policy).unwrap();
+    let response = reqwest::get(format!("{url}/v1/models")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    server.stop().await.unwrap();
+}
+
+#[test]
+fn release_daily_budget_excludes_prior_days() {
+    let state = GatewayState::in_memory(UltimateConfig::default()).unwrap();
+    let mut key = ur_core::ApiKeyPolicy::new_from_secret("budget", "fixture-test");
+    key.daily_budget_usd = Some(1.0);
+    state.storage.upsert_api_key(&key).unwrap();
+    let mut log = ur_core::RequestLogEntry {
+        timestamp: chrono::Utc::now() - chrono::Duration::days(1),
+        api_key_id: Some(key.id.clone()),
+        cost_usd: 2.0,
+        id: "old".into(),
+        method: "POST".into(),
+        path: "/v1/messages".into(),
+        ingress_format: WireFormat::OpenAiChat,
+        egress_format: WireFormat::OpenAiChat,
+        provider_id: "demo".into(),
+        account_id: None,
+        requested_model: "demo".into(),
+        resolved_model: "demo".into(),
+        status_code: 200,
+        latency_ms: 30,
+        ttft_ms: None,
+        stream: false,
+        usage: Default::default(),
+        scenario: None,
+        rule_id: None,
+        combo_id: None,
+        error: None,
+        trace: None,
+    };
+    state.storage.record_request(&log).unwrap();
+    assert!(
+        state
+            .check_api_key_policy(&key, "demo", Some("demo"))
+            .is_ok()
+    );
+    log.id = "today".into();
+    log.timestamp = chrono::Utc::now();
+    state.storage.record_request(&log).unwrap();
+    assert!(
+        state
+            .check_api_key_policy(&key, "demo", Some("demo"))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn upstream_stream_error_after_content_is_logged_as_failure() {
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    cfg.providers.push(make_account(
+        "openai-mock",
+        "openai",
+        &format!("{}/v1", upstream.base_url()),
+        WireFormat::OpenAiChat,
+        "fixture",
+        vec!["stream-error-fixture"],
+    ));
+    let (server, state, url) = spawn_gateway(cfg).await;
+    let response = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).json(&json!({"model":"openai/stream-error-fixture", "stream":true,"messages":[{"role":"user","content":"hi"}]})).send().await.unwrap();
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("partial") && body.contains("fixture failure"),
+        "{body}"
+    );
+    server.stop().await.unwrap();
+    assert_eq!(
+        state.storage.get_usage_summary(1).unwrap().failed_requests,
+        1
+    );
+    upstream.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_streams_and_json_finish_and_log_once() {
+    use futures::StreamExt;
+    let upstream = start_mock_upstream().await;
+    let mut cfg = UltimateConfig::default();
+    cfg.providers.push(make_account(
+        "openai-mock",
+        "openai",
+        &format!("{}/v1", upstream.base_url()),
+        WireFormat::OpenAiChat,
+        "fixture",
+        vec!["gpt-4o-mock"],
+    ));
+    let (server, state, url) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+    futures::stream::iter(0..256).for_each_concurrent(32, |n| {
+        let stream = n%2 == 0;
+        let request=client.post(format!("{url}/v1/chat/completions"))
+          .timeout(std::time::Duration::from_secs(15))
+          .json(&json!({"model":"openai/gpt-4o-mock","stream":stream,"messages":[{"role":"user","content":"hi"}]}));
+        async move {
+            let body=request.send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            if stream {
+                assert!(body.contains("from OpenAI stream!"));
+                assert_eq!(body.matches("[DONE]").count(),1);
+            } else {
+                let result:Value=serde_json::from_str(&body).unwrap();
+                assert_eq!(result["choices"][0]["message"]["content"],"Hello from mock OpenAI (gpt-4o-mock)!");
+            }
+        }
+    }).await;
+    server.stop().await.unwrap();
+    assert_eq!(upstream.state.take_captured().len(), 256);
+    assert_eq!(state.storage.count_request_logs(None, None).unwrap(), 256);
+    assert_eq!(state.status_snapshot().active_requests, 0);
+    upstream.stop();
+}
+
+#[test]
+fn gateway_base_url_brackets_ipv6_loopback_for_agent_setup() {
+    let mut config = UltimateConfig::default();
+    config.server.host = "::1".into();
+    config.server.port = 3456;
+    let state = GatewayState::in_memory(config).unwrap();
+    assert_eq!(state.gateway_base_url(), "http://[::1]:3456");
 }

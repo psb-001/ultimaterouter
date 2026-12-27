@@ -608,6 +608,57 @@ fn parse_sse_events(raw: &str) -> Vec<(Option<String>, String)> {
 }
 
 #[test]
+fn upstream_workbuddy_empty_finish_reason_is_not_a_stop() {
+    let mut stream = SseStreamTranslator::new(
+        WireFormat::OpenAiChat,
+        WireFormat::AnthropicMessages,
+        "test",
+    );
+    stream
+        .feed_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"\"}]}\n\n",
+        )
+        .unwrap();
+    assert_eq!(stream.finish_reason(), None);
+    stream.feed_chunk(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n").unwrap();
+    assert_eq!(stream.finish_reason(), Some(FinishReason::Length));
+}
+
+#[test]
+fn upstream_error_envelopes_are_not_successful_completions() {
+    for (format, body) in [
+        (
+            WireFormat::Codex,
+            json!({"status":"failed","output":[],"error":{"message":"failure"}}),
+        ),
+        (
+            WireFormat::OpenAiResponses,
+            json!({"type":"response.failed","response":{"status":"failed"}}),
+        ),
+        (
+            WireFormat::OpenAiChat,
+            json!({"error":{"message":"failure"}}),
+        ),
+    ] {
+        assert!(
+            parse_upstream_response(format, &body, "test").is_err(),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn upstream_tool_stop_and_reasoning_survive_json_translation() {
+    let tool = parse_upstream_response(WireFormat::OpenAiResponses, &json!({"status":"completed","error":null,"output":[{"type":"function_call","call_id":"abc","name":"read","arguments":"{}"}]}), "test").unwrap();
+    let msg = emit_client_response(WireFormat::AnthropicMessages, &tool, None).unwrap();
+    assert_eq!(msg["stop_reason"], "tool_use");
+    let chat = parse_upstream_response(WireFormat::OpenAiChat, &json!({"choices":[{"message":{"content":"answer","reasoning_content":"thought"},"finish_reason":"stop"}]}), "test").unwrap();
+    let out = emit_client_response(WireFormat::OpenAiChat, &chat, None).unwrap();
+    assert_eq!(out["choices"][0]["message"]["reasoning_content"], "thought");
+    assert_eq!(out["choices"][0]["message"]["content"], "answer");
+}
+
+#[test]
 fn sse_openai_to_anthropic_with_thinking_text_tools_usage_and_tiny_chunks() {
     let upstream_stream = concat!(
         ": OPENROUTER PROCESSING\n\n",
@@ -1387,4 +1438,32 @@ fn signature_cache_eviction_and_bridge_defaults() {
     let oai_opts = BridgeOptions::for_target(WireFormat::OpenAiChat);
     assert!(oai_opts.hoist_tool_result_images);
     assert!(!oai_opts.cache_control_anchoring);
+}
+
+#[test]
+fn stream_framing_preserves_split_unicode_crlf_and_unterminated_lines() {
+    for (format, data) in [
+        (
+            WireFormat::OpenAiChat,
+            ": ping\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"🌱\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"雪\"}}]}",
+        ),
+        (
+            WireFormat::Ollama,
+            "{\"message\":{\"content\":\"🌱\"}}\r\n{\"message\":{\"content\":\"雪\"}}",
+        ),
+    ] {
+        for cut in 0..=data.len() {
+            let mut translator = SseStreamTranslator::new(format, WireFormat::OpenAiChat, "demo");
+            let (head, tail) = data.as_bytes().split_at(cut);
+            for part in [head, &[], tail] {
+                translator.feed_chunk(part).unwrap();
+            }
+            translator.finish();
+            assert_eq!(
+                translator.accumulated_text(),
+                "🌱雪",
+                "{format:?} split at {cut}"
+            );
+        }
+    }
 }

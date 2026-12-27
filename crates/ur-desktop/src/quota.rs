@@ -221,6 +221,10 @@ async fn fetch(
 }
 
 pub fn refresh(state: &ur_gateway::GatewayState, handle: &rune::AppHandle<crate::state::AppState>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+    handle.update(move |s, _| s.quota_generation = generation);
     for account in state
         .current_config()
         .providers
@@ -238,11 +242,15 @@ pub fn refresh(state: &ur_gateway::GatewayState, handle: &rune::AppHandle<crate:
                 Err(reason) => (reason.to_owned(), None),
             };
             handle.update(move |s, _| {
-                if s.config.providers.iter().any(|a| {
-                    a.id == account.id
-                        && a.oauth_access_token == account.oauth_access_token
-                        && a.api_key == account.api_key
-                }) {
+                if s.quota_generation == generation
+                    && s.config.providers.iter().any(|a| {
+                        supported(a)
+                            && a.provider_id == account.provider_id
+                            && a.id == account.id
+                            && a.oauth_access_token == account.oauth_access_token
+                            && a.api_key == account.api_key
+                    })
+                {
                     s.account_identities.remove(&account.id);
                     if let Some(label) = identity {
                         s.account_identities.insert(account.id.clone(), label);

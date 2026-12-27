@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use ur_core::{AuthKind, Capability, ProviderAccountConfig, ProviderCategory, WireFormat};
@@ -139,7 +139,7 @@ pub fn configured_model_providers(
     mut live_models: impl FnMut(&ProviderAccountConfig) -> Option<Vec<String>>,
 ) -> Vec<ConfiguredModelProvider> {
     let registry = ProviderRegistry::global();
-    let mut choices = IndexMap::<String, ConfiguredModelProvider>::new();
+    let mut choices = IndexMap::<String, (ConfiguredModelProvider, IndexSet<String>)>::new();
     for account in accounts.iter().filter(|account| account.enabled) {
         let spec = registry.get(&account.provider_id);
         if spec.is_some_and(|spec| {
@@ -156,14 +156,17 @@ pub fn configured_model_providers(
             continue;
         }
         let id = spec.map_or(account.provider_id.as_str(), |spec| spec.id.as_str());
-        let choice = choices
-            .entry(id.to_string())
-            .or_insert_with(|| ConfiguredModelProvider {
-                id: id.to_string(),
-                name: spec.map_or_else(|| account.label.clone(), |spec| spec.name.clone()),
-                models: Vec::new(),
-                accepts_custom_model: false,
-            });
+        let (choice, unique) = choices.entry(id.to_string()).or_insert_with(|| {
+            (
+                ConfiguredModelProvider {
+                    id: id.to_string(),
+                    name: spec.map_or_else(|| account.label.clone(), |spec| spec.name.clone()),
+                    models: Vec::new(),
+                    accepts_custom_model: false,
+                },
+                IndexSet::new(),
+            )
+        });
         let unrestricted =
             account.models.is_empty() || account.models.iter().any(|id| id.trim() == "*");
         choice.accepts_custom_model |= unrestricted;
@@ -180,12 +183,18 @@ pub fn configured_model_providers(
             .map(|id| id.trim())
             .filter(|id| !id.is_empty() && *id != "*")
         {
-            if !choice.models.iter().any(|existing| existing == id) {
-                choice.models.push(id.to_string());
+            if !unique.contains(id) {
+                unique.insert(id.to_string());
             }
         }
     }
-    let mut choices: Vec<_> = choices.into_values().collect();
+    let mut choices: Vec<_> = choices
+        .into_values()
+        .map(|(mut choice, unique)| {
+            choice.models = unique.into_iter().collect();
+            choice
+        })
+        .collect();
     choices.sort_by_cached_key(|provider| provider.name.to_lowercase());
     choices
 }

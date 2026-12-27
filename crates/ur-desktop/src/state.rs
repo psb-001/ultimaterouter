@@ -283,7 +283,10 @@ pub enum BackendCommand {
     TestAccount(String),
     RefreshProviderModels(String),
     RefreshQuotas,
-    ProbeModels { targets: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool> },
+    ProbeModels {
+        targets: Vec<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     DiscoverLocalProviders,
     SaveScenarios(ScenarioRoutingConfig),
     UpsertRule(RoutingRule),
@@ -1165,15 +1168,26 @@ impl AgentRowView {
             installed: detected.installed,
             binary_path,
             configured_for_ur: detected.pointed_at_router,
-            models: detected.config_path.as_deref().filter(|_| detected.pointed_at_router)
-                .map(|path| ur_agents::read_model_list(spec.id, path)).unwrap_or_default(),
+            models: detected
+                .config_path
+                .as_deref()
+                .filter(|_| detected.pointed_at_router)
+                .map(|path| ur_agents::read_model_list(spec.id, path))
+                .unwrap_or_default(),
             live_route: detected.config_path.as_deref().is_some_and(|path| {
-                matches!(spec.id, "pi" | "opencode") && path.metadata().is_ok_and(|m| m.len() < 4_194_304)
-                    && std::fs::read_to_string(path).is_ok_and(|raw| raw.contains(&format!("/agent/{}/v1",spec.id)))
+                matches!(spec.id, "pi" | "opencode")
+                    && path.metadata().is_ok_and(|m| m.len() < 4_194_304)
+                    && std::fs::read_to_string(path)
+                        .is_ok_and(|raw| raw.contains(&format!("/agent/{}/v1", spec.id)))
             }),
             detected_model: if spec.id == "pi" {
-                detected.config_path.as_deref().and_then(|path| ur_agents::detect_pi_router_model(path, base_url))
-            } else { None },
+                detected
+                    .config_path
+                    .as_deref()
+                    .and_then(|path| ur_agents::detect_pi_router_model(path, base_url))
+            } else {
+                None
+            },
             snippet,
         }
     }
@@ -1198,7 +1212,10 @@ impl AgentModelSelection {
         if provider.trim().is_empty() || model.trim().is_empty() {
             return None;
         }
-        Some(Self { provider_id: Some(provider.into()), model_id: Some(model.into()) })
+        Some(Self {
+            provider_id: Some(provider.into()),
+            model_id: Some(model.into()),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1300,6 +1317,7 @@ pub struct AppState {
     pub last_test_result: Option<AccountTestBanner>,
     pub discovered_models: HashMap<String, Vec<String>>,
     pub account_efforts: HashMap<String, String>,
+    pub quota_generation: u64,
     pub account_quotas: HashMap<String, String>,
     pub account_identities: HashMap<String, String>,
 
@@ -1409,8 +1427,13 @@ impl AppState {
             agent_model_picker: Default::default(),
             agent_effort_picker: Default::default(),
             agent_details_open: false,
-            probe_results: HashMap::new(), probe_cancel: None, probe_confirm: vec![],
-            probe_done: 0, probe_ok: 0, probe_total: 0, probe_status: "",
+            probe_results: HashMap::new(),
+            probe_cancel: None,
+            probe_confirm: vec![],
+            probe_done: 0,
+            probe_ok: 0,
+            probe_total: 0,
+            probe_status: "",
             agent_setup_pending: false,
             agent_setup_feedback: None,
             archive_query: TextEdit::new(""),
@@ -1425,6 +1448,7 @@ impl AppState {
             last_test_result: None,
             discovered_models: HashMap::new(),
             account_efforts: HashMap::new(),
+            quota_generation: 0,
             account_quotas: HashMap::new(),
             account_identities: HashMap::new(),
 
@@ -1690,6 +1714,18 @@ impl AppState {
     pub fn apply_gateway_config(&mut self, config: UltimateConfig, revision: String) {
         self.gateway_host = config.server.host.clone();
         self.gateway_port = config.server.port;
+        for old in &self.config.providers {
+            if !config.providers.iter().any(|new| {
+                new.id == old.id
+                    && new.provider_id == old.provider_id
+                    && new.api_key == old.api_key
+                    && new.oauth_access_token == old.oauth_access_token
+                    && crate::quota::supported(new)
+            }) {
+                self.account_quotas.remove(&old.id);
+                self.account_identities.remove(&old.id);
+            }
+        }
         self.config = config;
         self.config_revision = revision;
         self.settings_dirty = false;
@@ -1877,7 +1913,10 @@ impl AppState {
                 .agent_drafts
                 .get(id)
                 .cloned()
-                .or_else(|| self.saved_agent_target(id).and_then(AgentModelSelection::from_target))
+                .or_else(|| {
+                    self.saved_agent_target(id)
+                        .and_then(AgentModelSelection::from_target)
+                })
                 .unwrap_or_else(|| self.last_saved_agent_model.clone());
             self.agent_provider_picker = Default::default();
             self.agent_model_picker = Default::default();
@@ -1888,8 +1927,13 @@ impl AppState {
     }
 
     pub fn saved_agent_target(&self, id: &str) -> Option<&str> {
-        let row = self.agents.iter().find(|row| row.spec.id == id && row.configured_for_ur)?;
-        row.detected_model.as_deref().filter(|m| !m.starts_with("ur-live-"))
+        let row = self
+            .agents
+            .iter()
+            .find(|row| row.spec.id == id && row.configured_for_ur)?;
+        row.detected_model
+            .as_deref()
+            .filter(|m| !m.starts_with("ur-live-"))
             .or_else(|| self.saved_agent_targets.get(id).map(String::as_str))
     }
 
@@ -1903,7 +1947,11 @@ impl AppState {
             self.last_saved_agent_model = selection;
         }
         if self.selected_agent_id.is_none() {
-            if let Some(id) = self.filtered_agents().first().map(|row| row.spec.id.to_string()) {
+            if let Some(id) = self
+                .filtered_agents()
+                .first()
+                .map(|row| row.spec.id.to_string())
+            {
                 self.select_agent(&id);
             }
         } else if let Some(id) = self.selected_agent_id.clone()
@@ -1928,7 +1976,9 @@ impl AppState {
     }
 
     pub fn start_model_probes(&mut self) {
-        if self.probe_cancel.is_some() || self.probe_confirm.is_empty() { return; }
+        if self.probe_cancel.is_some() || self.probe_confirm.is_empty() {
+            return;
+        }
         let targets = std::mem::take(&mut self.probe_confirm);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.probe_total = targets.len();
@@ -1957,7 +2007,9 @@ impl AppState {
         if self.agent_setup_pending {
             return;
         }
-        let changes = if live || dry_run { Default::default() } else {
+        let changes = if live {
+            Default::default()
+        } else {
             self.model_changes.get(id).cloned().unwrap_or_default()
         };
         let cmd = BackendCommand::SetupAgent {
@@ -4181,5 +4233,23 @@ mod tests {
                 .iter()
                 .any(|item| item.kind == PaletteActionKind::Navigate(NavPage::Fusion))
         );
+    }
+    #[test]
+    fn release_reconnect_invalidates_quota_and_identity() {
+        let mut s = AppState::new();
+        let mut config = UltimateConfig::default();
+        config.providers.push(ProviderAccountConfig {
+            id: "test".into(),
+            provider_id: "mel".into(),
+            oauth_access_token: Some("old".into()),
+            ..Default::default()
+        });
+        s.apply_gateway_config(config.clone(), String::new());
+        s.account_quotas.insert("test".into(), "50%".into());
+        s.account_identities
+            .insert("test".into(), "Personal".into());
+        config.providers[0].oauth_access_token = Some("new".into());
+        s.apply_gateway_config(config, String::new());
+        assert!(s.account_quotas.is_empty() && s.account_identities.is_empty());
     }
 }

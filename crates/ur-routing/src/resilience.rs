@@ -133,6 +133,7 @@ pub struct AccountUsageWindow {
 /// Internal classification determining which resilience layer(s) handle an upstream failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailureScope {
+    RequestOnly,
     /// Layer 3: isolate `(account_id, model)` only without poisoning other models or provider circuit.
     ModelLockout,
     /// Layer 2: isolate `account_id` via exponential backoff or `Retry-After` without tripping provider circuit.
@@ -479,6 +480,7 @@ impl ResilienceTracker {
         let reset_secs = cfg.circuit_breaker_reset_secs;
 
         match scope {
+            FailureScope::RequestOnly => {}
             FailureScope::ModelLockout => {
                 // Layer 3 ONLY: isolate (account_id, model) without poisoning sibling models
                 // on the same account or tripping the provider-wide circuit breaker.
@@ -1092,8 +1094,8 @@ fn classify_failure(status_code: Option<u16>, error_msg: &str) -> FailureScope {
         || lower.contains("unsupported model")
         || lower.contains("invalid model")
         || lower.contains("unknown model")
-        || lower.contains("does not exist")
-        || lower.contains("not supported")
+        || (lower.contains("model")
+            && (lower.contains("does not exist") || lower.contains("model is not supported")))
         || lower.contains("deprecated model")
         || lower.contains("model_disabled")
         || lower.contains("no access to model");
@@ -1102,13 +1104,11 @@ fn classify_failure(status_code: Option<u16>, error_msg: &str) -> FailureScope {
         // 404 always isolates (account, model) without poisoning sibling models.
         Some(404) => FailureScope::ModelLockout,
         // 400 with unsupported/invalid model or model-scoped error isolates (account, model).
-        Some(400)
-            if mentions_unsupported_model || mentions_model_quota || lower.contains("model") =>
-        {
+        Some(400) if mentions_unsupported_model || mentions_model_quota => {
             FailureScope::ModelLockout
         }
-        // 400 generic client error still avoids tripping provider circuit.
-        Some(400) => FailureScope::ModelLockout,
+        // A rejected prompt or malformed request says nothing about model availability.
+        Some(400) => FailureScope::RequestOnly,
         // 429 with explicit per-model quota exhaustion locks just that model on the account.
         Some(429) if mentions_model_quota => FailureScope::ModelLockout,
         // Standard 429 or account auth/billing errors cool down only that account (Layer 2).

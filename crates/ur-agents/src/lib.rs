@@ -26,13 +26,13 @@ pub use catalog::{
 };
 pub use detect::{
     DetectedAgent, default_gateway_base_url, detect_agent, detect_agent_in_home,
-    detect_installed_agents, detect_installed_agents_for_gateway, detect_pi_router_model, expand_tilde_path,
-    inspect_config_for_router, resolve_agent_config_path,
+    detect_installed_agents, detect_installed_agents_for_gateway, detect_pi_router_model,
+    expand_tilde_path, inspect_config_for_router, resolve_agent_config_path,
 };
 pub use patcher::{
-    AgentConfigSnippet, ConfigFormat, PatchResult, apply_model_changes, apply_agent_config, apply_agent_config_in_home,
-    backup_path_for, build_agent_env, generate_agent_snippet, normalize_root_url,
-    restore_agent_backup, restore_agent_backup_in_home,
+    AgentConfigSnippet, ConfigFormat, PatchResult, apply_agent_config, apply_agent_config_in_home,
+    apply_model_changes, backup_path_for, build_agent_env, generate_agent_snippet,
+    normalize_root_url, restore_agent_backup, restore_agent_backup_in_home,
 };
 pub use presets::{
     BUILTIN_PRESET_COUNT, ModePackWeights, apply_preset_to_config, builtin_presets, find_preset,
@@ -374,48 +374,145 @@ mod tests {
         let home = TempHome::new("pi-effort");
         let gateway = "http://127.0.0.1:3456";
         let target = "mel/gpt-6.1-terra(xhigh)";
-        let patch = apply_agent_config_in_home("pi", gateway, "fixture", Some(target), false, home.path()).unwrap();
-        let root: serde_json::Value = serde_json::from_slice(&std::fs::read(&patch.target_path).unwrap()).unwrap();
+        let patch =
+            apply_agent_config_in_home("pi", gateway, "fixture", Some(target), false, home.path())
+                .unwrap();
+        let root: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&patch.target_path).unwrap()).unwrap();
         let alias = &root["providers"]["ultimate-router"]["models"][1];
         assert_eq!(alias["id"], "mel/gpt-6.1-terra");
         assert_eq!(alias["samplingParams"]["reasoning_effort"], "xhigh");
-        assert_eq!(detect_pi_router_model(&patch.target_path, gateway).as_deref(), Some(target));
+        assert_eq!(
+            detect_pi_router_model(&patch.target_path, gateway).as_deref(),
+            Some(target)
+        );
+    }
+
+    #[test]
+    fn release_zed_preserves_existing_provider() {
+        let home = TempHome::new("zed-conflict");
+        let path = home.path().join(".config/zed/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"language_models":{"openai":{"api_url":"https://example.org/v1","available_models":[{"name":"mel/auto","max_tokens":32}]}}}"#;
+        std::fs::write(&path, original).unwrap();
+        assert!(
+            apply_agent_config_in_home(
+                "zed",
+                "http://localhost:3456",
+                "test",
+                Some("mel/auto"),
+                false,
+                home.path()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
     fn model_list_batch_updates_have_one_restorable_backup() {
-        for spec in all_agents().iter().filter(|a|has_model_list(a.id)) {
+        for spec in all_agents().iter().filter(|a| has_model_list(a.id)) {
             let home = TempHome::new(spec.id);
             let gateway = "http://127.0.0.1:3456";
-            let original = apply_agent_config_in_home(spec.id, gateway, "test", Some("mel/old(high)"), false, home.path()).unwrap();
-            assert_eq!(read_model_list(spec.id,&original.target_path),["mel/old(high)"],"{}",spec.id);
-            let changes = ModelChanges {added:vec!["openai/new".into(),"groq/new".into()],removed:vec!["mel/old(high)".into()]};
-            let patch = crate::patcher::patch_in_home(spec.id,gateway,"test",Some("groq/new"),false,home.path(),&changes).unwrap();
-            assert_eq!(std::fs::read_to_string(patch.backup_path.unwrap()).unwrap(),original.new_content);
-            let mut models=read_model_list(spec.id,&patch.target_path);
+            let original = apply_agent_config_in_home(
+                spec.id,
+                gateway,
+                "test",
+                Some("mel/old(high)"),
+                false,
+                home.path(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_model_list(spec.id, &original.target_path),
+                ["mel/old(high)"],
+                "{}",
+                spec.id
+            );
+            let changes = ModelChanges {
+                added: vec!["openai/new".into(), "groq/new".into()],
+                removed: vec!["mel/old(high)".into()],
+            };
+            let preview = crate::patcher::patch_in_home(
+                spec.id,
+                gateway,
+                "test",
+                Some("groq/new"),
+                true,
+                home.path(),
+                &changes,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&original.target_path).unwrap(),
+                original.new_content
+            );
+            let patch = crate::patcher::patch_in_home(
+                spec.id,
+                gateway,
+                "test",
+                Some("groq/new"),
+                false,
+                home.path(),
+                &changes,
+            )
+            .unwrap();
+            assert_eq!(patch.new_content, preview.new_content);
+            assert_eq!(
+                std::fs::read_to_string(patch.backup_path.unwrap()).unwrap(),
+                original.new_content
+            );
+            let mut models = read_model_list(spec.id, &patch.target_path);
             models.sort();
-            assert_eq!(models,["groq/new","openai/new"],"{}",spec.id);
+            assert_eq!(models, ["groq/new", "openai/new"], "{}", spec.id);
             assert!(!patch.new_content.contains("mel/old"));
         }
     }
 
     #[test]
     fn adding_models_preserves_other_providers_without_duplicates() {
-        for agent in ["pi", "opencode", "openclaw", "crush", "zed", "continue", "factory-droid", "github-copilot"] {
+        for agent in [
+            "pi",
+            "opencode",
+            "openclaw",
+            "crush",
+            "zed",
+            "continue",
+            "factory-droid",
+            "github-copilot",
+        ] {
             let home = TempHome::new(agent);
             let gateway = "http://127.0.0.1:3456";
             for model in ["mel/alpha", "openai/beta", "openai/beta"] {
-                let patch = apply_agent_config_in_home(agent, gateway, "test", Some(model), false, home.path())
-                    .unwrap_or_else(|e| panic!("{agent}: {e}"));
+                let patch = apply_agent_config_in_home(
+                    agent,
+                    gateway,
+                    "test",
+                    Some(model),
+                    false,
+                    home.path(),
+                )
+                .unwrap_or_else(|e| panic!("{agent}: {e}"));
                 if model == "openai/beta" {
                     assert!(patch.new_content.contains("mel/alpha"), "{agent}");
                     assert!(patch.new_content.contains("openai/beta"), "{agent}");
                     if agent == "pi" {
-                        assert_eq!(detect_pi_router_model(&patch.target_path, gateway).as_deref(), Some(model));
+                        assert_eq!(
+                            detect_pi_router_model(&patch.target_path, gateway).as_deref(),
+                            Some(model)
+                        );
                     }
                 }
             }
-            let repeat = apply_agent_config_in_home(agent, gateway, "test", Some("openai/beta"), true, home.path()).unwrap();
+            let repeat = apply_agent_config_in_home(
+                agent,
+                gateway,
+                "test",
+                Some("openai/beta"),
+                true,
+                home.path(),
+            )
+            .unwrap();
             assert!(!repeat.changed, "{agent} duplicated a saved model");
         }
     }
@@ -425,15 +522,9 @@ mod tests {
         let home = TempHome::new("pi-model");
         let gateway = "http://127.0.0.1:3456";
         let target = "workbuddy/kimi-k3.2-flash";
-        let patch = apply_agent_config_in_home(
-            "pi",
-            gateway,
-            "sk-ur-pi",
-            Some(target),
-            false,
-            home.path(),
-        )
-        .expect("patch pi models.json");
+        let patch =
+            apply_agent_config_in_home("pi", gateway, "sk-ur-pi", Some(target), false, home.path())
+                .expect("patch pi models.json");
 
         let snippet = generate_agent_snippet("pi", gateway, "sk-ur-pi", Some(target))
             .expect("generate pi snippet");
@@ -443,9 +534,11 @@ mod tests {
         );
         assert!(snippet.config_preview.contains(target));
 
-        let detected =
-            detect_agent_in_home(find_agent("pi").unwrap(), home.path(), gateway, false);
-        assert!(!detected.installed, "writing models.json must not mark Pi installed");
+        let detected = detect_agent_in_home(find_agent("pi").unwrap(), home.path(), gateway, false);
+        assert!(
+            !detected.installed,
+            "writing models.json must not mark Pi installed"
+        );
         assert!(detected.pointed_at_router);
         assert_eq!(
             detected
@@ -850,11 +943,17 @@ mod tests {
             assert!(detected.installed);
         }
 
-        let extension = home.path().join(".vscode/extensions/github.copilot-chat-1.2.3");
+        let extension = home
+            .path()
+            .join(".vscode/extensions/github.copilot-chat-1.2.3");
         fs::create_dir_all(&extension).unwrap();
         let copilot = find_agent("github-copilot").unwrap();
         assert!(!detect_agent_in_home(copilot, home.path(), gateway, false).installed);
-        fs::write(extension.join("package.json"), r#"{"publisher":"GitHub","name":"copilot-chat"}"#).unwrap();
+        fs::write(
+            extension.join("package.json"),
+            r#"{"publisher":"GitHub","name":"copilot-chat"}"#,
+        )
+        .unwrap();
         assert!(detect_agent_in_home(copilot, home.path(), gateway, false).installed);
 
         // Full system detection smoke test returns all 42 agents

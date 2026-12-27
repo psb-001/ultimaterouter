@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-27
+
+- Restrict management access to loopback, keep credentials out of agent setup responses, and enforce disabled keys and provider restrictions across fallback routes.
+- Fix daily budget resets, concurrent database upgrades, stale quota displays, and agent configuration previews and saves.
+- Handle empty WorkBuddy finish reasons and provider errors in JSON and streaming responses. Rejected prompts no longer lock out healthy models.
+- Maintain hourly usage totals incrementally, reuse compiled routing rules, and reduce repeated work in streaming and large model lists.
+
 ## [1.2.0] - 2026-12-27
 
 - Manage models from multiple providers in one agent. Review additions and removals, undo edits and save the full list with a single backup.
@@ -96,7 +103,8 @@ Initial flagship release of **Ultimate Router** — a pure native Rust (Edition 
 - **Cloudflare Kumo + Emil Kowalski Design & Motion System**: 7-tier luminance surfaces in Light and Dark modes, Cobalt/Orange split brand identity, strict 400/500/600 weight discipline with tabular numerals, concentric `LayerCard` geometry, critically damped springs, and reduced-motion support.
 - **Deterministic Headless Verification**: 11 demo-seeded studio scenes (`overview`, `providers`, `routing`, `combos`, `agents`, `fusion`, `logs`, `usage`, `keys`, `settings`, `palette`) verifiable via Rune's `--tree`, `--snap`, `--crop`, `--script`, and `--tree-at` with `strict_keys(true)`.
 
-[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/psb-001/ultimaterouter/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/psb-001/ultimaterouter/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/psb-001/ultimaterouter/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/psb-001/ultimaterouter/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/psb-001/ultimaterouter/compare/v1.0.0...v1.0.1

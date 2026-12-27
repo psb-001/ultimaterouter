@@ -109,7 +109,11 @@ pub async fn execute_inference(state: GatewayState, req: InferenceRequest) -> Ur
         // Clients may cache their scoped URL after returning to model selection.
         let use_client_model = scoped.is_some()
             && requested_model.contains('/')
-            && state.storage.kv_get(&format!("desktop.live-route.{agent}"))?.as_deref() == Some("off");
+            && state
+                .storage
+                .kv_get(&format!("desktop.live-route.{agent}"))?
+                .as_deref()
+                == Some("off");
         if !use_client_model {
             canonical.model = state
                 .storage
@@ -164,14 +168,19 @@ pub async fn execute_inference(state: GatewayState, req: InferenceRequest) -> Ur
 
     // 4. Enforce API key policy against requested/resolved model & provider
     if let Some(policy) = &req.api_key_policy {
-        let primary_provider = decision.candidates.first().map(|c| c.provider_id.as_str());
-        let check_model = decision
-            .candidates
-            .first()
-            .map(|c| c.model.as_str())
-            .filter(|m| !m.is_empty())
-            .unwrap_or(&requested_model);
-        state.check_api_key_policy(policy, check_model, primary_provider)?;
+        // Validate all destinations before any upstream call, but debit RPM only once.
+        let authorize = |candidate: &ResolvedCandidate| {
+            state.check_destination(policy, &candidate.model, Some(&candidate.provider_id))
+        };
+        match &decision.execution_mode {
+            ExecutionMode::Single => decision.candidates.iter().try_for_each(authorize)?,
+            ExecutionMode::Fusion { panel, judge } => {
+                panel.iter().try_for_each(authorize)?;
+                authorize(judge)?;
+            }
+            ExecutionMode::Pipeline { stages } => stages.iter().try_for_each(authorize)?,
+        }
+        state.check_request_limits(policy)?;
     }
 
     // 5. Fail-open Token Saver compression
@@ -860,41 +869,48 @@ async fn execute_candidate_non_streaming(
                 "response.completed" | "response.incomplete" if event["response"].is_object() => {
                     Some(Ok(event["response"].take()))
                 }
-                "error" | "response.failed" => {
-                    Some(Err("Codex reported a failed response".to_owned()))
-                }
+                "error" | "response.failed" => Some(Ok(event)),
                 _ => None,
             })
             .unwrap_or_else(|| Err("Codex stream ended before completion".to_owned()))
     } else {
         serde_json::from_str(&body_text).map_err(|e| e.to_string())
     };
-    let upstream_json: Value = decoded.map_err(|e| {
-        let msg = format!("invalid JSON from upstream provider '{}': {e}", spec.id);
-        record_failure_and_emit_circuit(
-            &ctx.state,
-            &candidate.provider_id,
-            &account_id_str,
-            &candidate.model,
-            Some(502),
-            None,
-            &msg,
-            prev_circuit,
-        );
-        attempts.push(RouteAttempt {
-            provider_id: candidate.provider_id.clone(),
-            account_id: resolved_account_id.clone(),
-            model: candidate.model.clone(),
-            status_code: Some(502),
-            latency_ms,
-            succeeded: false,
-            error: Some(msg.clone()),
-        });
-        (UrError::translation(msg), egress_format)
-    })?;
-
-    let canonical_resp = parse_upstream_response(egress_format, &upstream_json, &candidate.model)
-        .map_err(|e| (e, egress_format))?;
+    let (upstream_json, canonical_resp) = decoded
+        .map_err(|e| {
+            UrError::translation(format!(
+                "invalid JSON from upstream provider '{}': {e}",
+                spec.id
+            ))
+        })
+        .and_then(|json| {
+            let response = parse_upstream_response(egress_format, &json, &candidate.model)?;
+            Ok((json, response))
+        })
+        .map_err(|err| {
+            let msg = err.to_string();
+            let status = err.status_code();
+            record_failure_and_emit_circuit(
+                &ctx.state,
+                &candidate.provider_id,
+                &account_id_str,
+                &candidate.model,
+                Some(status),
+                None,
+                &msg,
+                prev_circuit,
+            );
+            attempts.push(RouteAttempt {
+                provider_id: candidate.provider_id.clone(),
+                account_id: resolved_account_id.clone(),
+                model: candidate.model.clone(),
+                status_code: Some(status),
+                latency_ms,
+                succeeded: false,
+                error: Some(msg),
+            });
+            (err, egress_format)
+        })?;
 
     let cost_usd = estimate_cost_usd(&candidate.model, &canonical_resp.usage);
     let total_tokens = canonical_resp.usage.effective_total();
@@ -1154,9 +1170,13 @@ async fn try_candidate_streaming(
     }
 
     // Check for pre-content failure or empty stream
-    if let Some(err_msg) = early_err
-        && !translator.has_emitted_content()
+    if !translator.has_emitted_content()
+        && let Some(err) = translator
+            .upstream_error()
+            .or_else(|| early_err.map(|msg| UrError::upstream(502, msg)))
     {
+        let err_msg = err.to_string();
+        let status = err.status_code();
         ctx.state
             .routing
             .resilience()
@@ -1167,7 +1187,7 @@ async fn try_candidate_streaming(
             &candidate.provider_id,
             &account_id_str,
             &candidate.model,
-            Some(502),
+            Some(status),
             None,
             &err_msg,
             prev_circuit,
@@ -1176,14 +1196,15 @@ async fn try_candidate_streaming(
             provider_id: candidate.provider_id.clone(),
             account_id: resolved_account_id,
             model: candidate.model.clone(),
-            status_code: Some(502),
+            status_code: Some(status),
             latency_ms,
             succeeded: false,
-            error: Some(err_msg.clone()),
+            error: Some(err_msg),
         });
-        return Ok(StreamStartResult::RetryableFailure(UrError::upstream(
-            502, err_msg,
-        )));
+        if err.is_retryable() {
+            return Ok(StreamStartResult::RetryableFailure(err));
+        }
+        return Err(err);
     }
 
     if !translator.has_emitted_content()
@@ -1266,7 +1287,9 @@ fn build_streaming_response(
 
         // 2. Stream remaining upstream chunks
         if let Some(mut stream) = committed.remaining_stream.take() {
-            while let Some(item) = stream.next().await {
+            while !committed.translator.is_finished()
+                && let Some(item) = stream.next().await
+            {
                 match item {
                     Ok(chunk) => {
                         match feed_translator(
@@ -1336,13 +1359,19 @@ fn build_streaming_response(
         let resp_text = committed.translator.accumulated_text().to_string();
         let resp_preview = truncate_preview(&resp_text);
 
-        if let Some(err_msg) = mid_stream_error {
+        if let Some(err) = committed
+            .translator
+            .upstream_error()
+            .or_else(|| mid_stream_error.map(|msg| UrError::upstream(502, msg)))
+        {
+            let status = err.status_code();
+            let err_msg = err.to_string();
             record_failure_and_emit_circuit(
                 &ctx.state,
                 &candidate.provider_id,
                 &committed.account_id_str,
                 &candidate.model,
-                Some(502),
+                Some(status),
                 None,
                 &err_msg,
                 committed.prev_circuit,
@@ -1351,7 +1380,7 @@ fn build_streaming_response(
                 provider_id: candidate.provider_id.clone(),
                 account_id: committed.resolved_account_id.clone(),
                 model: candidate.model.clone(),
-                status_code: Some(502),
+                status_code: Some(status),
                 latency_ms,
                 succeeded: false,
                 error: Some(err_msg.clone()),
@@ -1361,7 +1390,7 @@ fn build_streaming_response(
                 &candidate,
                 committed.resolved_account_id,
                 committed.egress_format,
-                502,
+                status,
                 total_latency_ms,
                 Some(committed.ttft_ms),
                 true,

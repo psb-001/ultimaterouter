@@ -2,8 +2,9 @@
 //! script expression engine, `RewriteOp` applicator, and legacy `CUSTOM_ROUTER_PATH`
 //! Node.js router bridge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex::RegexBuilder;
@@ -333,9 +334,7 @@ pub fn evaluate_condition(cond: &RuleCondition, ctx: &RouteContext) -> bool {
         RuleOperator::Regex => {
             let hay = field_val.to_string_lossy();
             let pattern = json_to_string(&cond.value);
-            compile_safe_regex(&pattern, cond.case_insensitive)
-                .map(|re| re.is_match(&hay))
-                .unwrap_or(false)
+            condition_regex_matches(&pattern, cond.case_insensitive, &hay)
         }
         RuleOperator::Gt => match (field_val.as_f64(), json_to_f64(&cond.value)) {
             (Some(a), Some(b)) => a > b,
@@ -627,6 +626,45 @@ fn resolve_prefix_target(target_template: &str, stripped_model: &str) -> String 
         return format!("{trimmed}{stripped_model}");
     }
     trimmed.to_string()
+}
+
+// Cache only declarative rules. Script patterns can come from request data.
+fn condition_regex_matches(pattern: &str, insensitive: bool, text: &str) -> bool {
+    use parking_lot::RwLock;
+    const CAPACITY: usize = 32;
+    struct Entry {
+        insensitive: bool,
+        regex: Arc<regex::Regex>,
+    }
+    static CACHE: RwLock<VecDeque<Entry>> = RwLock::new(VecDeque::new());
+    let matches_key =
+        |entry: &Entry| entry.insensitive == insensitive && entry.regex.as_str() == pattern;
+    let hit = CACHE
+        .read()
+        .iter()
+        .find(|e| matches_key(e))
+        .map(|e| Arc::clone(&e.regex));
+    if let Some(regex) = hit {
+        return regex.is_match(text);
+    }
+    // Compile and match outside the lock so unrelated requests can proceed.
+    let Ok(regex) = compile_safe_regex(pattern, insensitive) else {
+        return false;
+    };
+    let matched = regex.is_match(text);
+    if pattern.len() <= 4096 {
+        let mut cache = CACHE.write();
+        if !cache.iter().any(matches_key) {
+            if cache.len() == CAPACITY {
+                cache.pop_front();
+            }
+            cache.push_back(Entry {
+                insensitive,
+                regex: Arc::new(regex),
+            });
+        }
+    }
+    matched
 }
 
 fn compile_safe_regex(pattern: &str, case_insensitive: bool) -> Result<regex::Regex, String> {

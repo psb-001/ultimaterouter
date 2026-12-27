@@ -75,6 +75,7 @@ pub struct SseStreamTranslator {
     client_started: bool,
     client_finished: bool,
     client_errored: bool,
+    upstream_error_code: Option<String>,
     active_block: Option<ActiveClientBlock>,
     next_block_index: usize,
     client_tool_index_map: HashMap<usize, usize>,
@@ -121,6 +122,7 @@ impl SseStreamTranslator {
             client_started: false,
             client_finished: false,
             client_errored: false,
+            upstream_error_code: None,
             active_block: None,
             next_block_index: 0,
             client_tool_index_map: HashMap::new(),
@@ -201,14 +203,25 @@ impl SseStreamTranslator {
 
     /// Parse raw upstream bytes into canonical stream events without encoding client frames yet.
     pub fn parse_upstream_chunk(&mut self, chunk: &[u8]) -> UrResult<Vec<CanonicalStreamEvent>> {
-        self.byte_buf.extend_from_slice(chunk);
         let mut events = Vec::new();
-
-        while let Some(newline_pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = self.byte_buf.drain(..=newline_pos).collect();
-            let line_str = String::from_utf8_lossy(&raw_line);
-            let line = line_str.trim_end_matches(['\r', '\n']);
-            self.process_line(line, &mut events);
+        // Scan only fresh bytes. Borrow complete lines directly and buffer just
+        // the fragments that straddle chunks (including split UTF-8 sequences).
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            if !part.ends_with(b"\n") {
+                self.byte_buf.extend_from_slice(part);
+                break;
+            }
+            let mut partial = std::mem::take(&mut self.byte_buf);
+            let raw = if partial.is_empty() {
+                part
+            } else {
+                partial.extend_from_slice(part);
+                partial.as_slice()
+            };
+            let line = String::from_utf8_lossy(raw);
+            self.process_line(line.trim_end_matches(['\r', '\n']), &mut events);
+            partial.clear();
+            self.byte_buf = partial;
         }
 
         Ok(events)
@@ -299,7 +312,8 @@ impl SseStreamTranslator {
                     self.finish_reason = Some(*fr);
                 }
             }
-            CanonicalStreamEvent::Error { .. } | CanonicalStreamEvent::Done => {}
+            CanonicalStreamEvent::Error { code, .. } => self.upstream_error_code = code.clone(),
+            CanonicalStreamEvent::Done => {}
         }
 
         // Dispatch encoding to target client format
@@ -355,6 +369,12 @@ impl SseStreamTranslator {
         !self.accumulated_text.is_empty()
             || !self.accumulated_thinking.is_empty()
             || !self.accumulated_tool_calls.is_empty()
+    }
+
+    /// A terminal error is not a successful end of stream, even after content.
+    pub fn upstream_error(&self) -> Option<ur_core::UrError> {
+        self.client_errored
+            .then(|| crate::response::provider_failure(self.upstream_error_code.as_deref()))
     }
 
     /// Returns `true` once a terminal stop/done/error frame has been emitted.
@@ -583,7 +603,9 @@ impl SseStreamTranslator {
                 }
             }
 
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && !reason.trim().is_empty()
+            {
                 out.push(CanonicalStreamEvent::MessageStop {
                     finish_reason: Some(map_openai_finish_reason(reason)),
                 });

@@ -1665,15 +1665,21 @@ async fn handle_list_agents(State(state): State<GatewayState>) -> Response {
     let model_providers = ur_providers::configured_model_providers(&cfg.providers, |account| {
         state.discovered_models(account)
     });
-    let default_key = cfg.server.api_key.unwrap_or_else(|| "ur-local".to_string());
+    let default_key = if cfg.server.api_key.is_some() {
+        "YOUR_GATEWAY_KEY"
+    } else {
+        "ur-local"
+    };
 
     let items: Vec<Value> = detected
         .into_iter()
         .map(|det| {
             let spec = find_agent(&det.id);
-            let snippet = generate_agent_snippet(&det.id, &base_url, &default_key, None).ok();
+            let snippet = generate_agent_snippet(&det.id, &base_url, default_key, None).ok();
             let mut val = serde_json::to_value(&det).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
+                // External agent URLs may contain credentials in the path or query.
+                obj.remove("detected_base_url");
                 obj.insert("configured".to_string(), json!(det.pointed_at_router));
                 if let Some(s) = spec {
                     obj.insert(
@@ -1744,6 +1750,11 @@ async fn handle_setup_agent(
 
     let base_url = state.gateway_base_url();
     let cfg = state.current_config();
+    let preview_key = if payload.api_key.is_some() || cfg.server.api_key.is_some() {
+        "YOUR_GATEWAY_KEY"
+    } else {
+        "ur-local"
+    };
     let api_key = payload
         .api_key
         .as_deref()
@@ -1758,7 +1769,8 @@ async fn handle_setup_agent(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let dry_run = payload.dry_run.unwrap_or(false);
-    let live = payload.live && model.is_some_and(|m| m.contains('/'))
+    let live = payload.live
+        && model.is_some_and(|m| m.contains('/'))
         && matches!(spec.id, "pi" | "opencode" | "codex" | "claude-code");
     let base_url = if live {
         format!("{base_url}/agent/{}", spec.id)
@@ -1766,7 +1778,7 @@ async fn handle_setup_agent(
         base_url
     };
 
-    let snippet = match generate_agent_snippet(spec.id, &base_url, &api_key, model) {
+    let snippet = match generate_agent_snippet(spec.id, &base_url, preview_key, model) {
         Ok(s) => s,
         Err(err) => return err_response(err),
     };
@@ -1786,18 +1798,17 @@ async fn handle_setup_agent(
         Ok(patch) => {
             if !dry_run
                 && let Some(target) = model
-            {
-                if let Err(err) = state
+                && let Err(err) = state
                     .storage
                     .kv_set(&format!("desktop.agent-target.{}", spec.id), target)
                     .and_then(|_| {
-                        state
-                            .storage
-                            .kv_set(&format!("desktop.live-route.{}", spec.id), if live { "scoped" } else { "off" })
+                        state.storage.kv_set(
+                            &format!("desktop.live-route.{}", spec.id),
+                            if live { "scoped" } else { "off" },
+                        )
                     })
-                {
-                    return err_response(err);
-                }
+            {
+                return err_response(err);
             }
             let target_path = patch.target_path.display().to_string();
             let msg = if dry_run {
@@ -1812,7 +1823,11 @@ async fn handle_setup_agent(
                 "agent_id": spec.id,
                 "auto_patched": !dry_run,
                 "config_path": target_path,
-                "patch": patch,
+                "patch": {
+                    "agent_id": patch.agent_id, "format":patch.format,
+                    "target_path":target_path, "backup_path":patch.backup_path,
+                    "dry_run":patch.dry_run,"created_new":patch.created_new,"changed":patch.changed
+                },
                 "snippet": snippet,
                 "message": msg,
             }))

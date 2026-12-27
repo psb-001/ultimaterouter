@@ -20,6 +20,20 @@ pub fn parse_upstream_response(
     body: &Value,
     model: &str,
 ) -> UrResult<CanonicalResponse> {
+    // Providers can return a protocol-level failure with HTTP 200. Never turn
+    // one into an empty assistant message or copy arbitrary error text into logs.
+    if body
+        .get("error")
+        .is_some_and(|error| !error.is_null() && error != false)
+        || matches!(body["type"].as_str(), Some("response.failed" | "error"))
+        || body["status"] == "failed"
+    {
+        let code = body["error"]["code"]
+            .as_str()
+            .or_else(|| body["response"]["error"]["code"].as_str())
+            .or_else(|| body["code"].as_str());
+        return Err(provider_failure(code));
+    }
     match format {
         WireFormat::AnthropicMessages => parse_anthropic_response(body, model),
         WireFormat::OpenAiResponses | WireFormat::Codex => {
@@ -36,6 +50,19 @@ pub fn parse_upstream_response(
         | WireFormat::Clova
         | WireFormat::WebSession
         | WireFormat::CustomJson => parse_openai_chat_response(body, model),
+    }
+}
+
+pub(crate) fn provider_failure(code: Option<&str>) -> UrError {
+    match code {
+        Some(
+            code @ ("cyber_policy"
+            | "content_policy_violation"
+            | "context_length_exceeded"
+            | "invalid_request_error"),
+        ) => UrError::upstream(400, format!("Provider rejected request: {code}")),
+        Some("rate_limit_exceeded") => UrError::rate_limited("Provider rate limit exceeded", None),
+        _ => UrError::upstream(502, "Provider reported a failed response"),
     }
 }
 

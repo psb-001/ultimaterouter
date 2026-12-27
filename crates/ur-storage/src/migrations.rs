@@ -220,10 +220,64 @@ CREATE TRIGGER IF NOT EXISTS context_archive_au AFTER UPDATE ON context_archive 
 END;
 "#,
     },
+    Migration {
+        version: 3,
+        name: "request_hour_totals",
+        sql: r#"
+-- Request logs are append-only except for pruning. Keep this projection
+-- transactionally consistent even when an older daemon writes to the DB.
+CREATE TABLE request_hours (
+    hour TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL,
+    errors INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    latency_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+
+INSERT INTO request_hours
+SELECT substr(timestamp, 1, 13), COUNT(*),
+       SUM(status_code >= 400 OR error_message IS NOT NULL),
+       SUM(input_tokens), SUM(output_tokens), SUM(total_tokens),
+       SUM(cost_usd), SUM(latency_ms)
+FROM request_logs GROUP BY 1;
+
+CREATE TRIGGER request_hours_insert AFTER INSERT ON request_logs BEGIN
+    INSERT INTO request_hours VALUES (
+        substr(NEW.timestamp, 1, 13), 1,
+        NEW.status_code >= 400 OR NEW.error_message IS NOT NULL,
+        NEW.input_tokens, NEW.output_tokens, NEW.total_tokens,
+        NEW.cost_usd, NEW.latency_ms
+    ) ON CONFLICT(hour) DO UPDATE SET
+        requests = requests + 1,
+        errors = errors + excluded.errors,
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        total_tokens = total_tokens + excluded.total_tokens,
+        cost_usd = cost_usd + excluded.cost_usd,
+        latency_ms = latency_ms + excluded.latency_ms;
+END;
+
+CREATE TRIGGER request_hours_delete AFTER DELETE ON request_logs BEGIN
+    UPDATE request_hours SET
+        requests = requests - 1,
+        errors = errors - (OLD.status_code >= 400 OR OLD.error_message IS NOT NULL),
+        input_tokens = input_tokens - OLD.input_tokens,
+        output_tokens = output_tokens - OLD.output_tokens,
+        total_tokens = total_tokens - OLD.total_tokens,
+        cost_usd = cost_usd - OLD.cost_usd,
+        latency_ms = latency_ms - OLD.latency_ms
+    WHERE hour = substr(OLD.timestamp, 1, 13);
+    DELETE FROM request_hours WHERE hour = substr(OLD.timestamp, 1, 13) AND requests = 0;
+END;
+"#,
+    },
 ];
 
 /// Latest schema migration version defined in this crate.
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 /// Configure SQLite connection pragmas (WAL mode, 5s busy timeout, foreign keys ON).
 pub fn configure_connection(conn: &Connection) -> UrResult<()> {
@@ -274,12 +328,27 @@ pub fn run_migrations(conn: &mut Connection) -> UrResult<i64> {
             continue;
         }
 
-        let tx = conn.transaction().map_err(|e| {
-            UrError::storage(format!(
-                "failed to start migration transaction v{} ({}): {e}",
-                migration.version, migration.name
-            ))
-        })?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| {
+                UrError::storage(format!(
+                    "failed to start migration transaction v{} ({}): {e}",
+                    migration.version, migration.name
+                ))
+            })?;
+
+        // Another process may have upgraded the database while we waited for the writer lock.
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+                [migration.version],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| UrError::storage(format!("failed to recheck migration version: {e}")))?
+        {
+            latest = latest.max(migration.version);
+            continue;
+        }
 
         tx.execute_batch(migration.sql).map_err(|e| {
             UrError::storage(format!(
@@ -321,6 +390,34 @@ pub fn run_migrations(conn: &mut Connection) -> UrResult<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_upgrade_rechecks_version_after_waiting_for_writer() {
+        let path = std::env::temp_dir().join(format!("ur-upgrade-{}.db", uuid::Uuid::new_v4()));
+        let mut first = Connection::open(&path).unwrap();
+        configure_connection(&first).unwrap();
+        run_migrations(&mut first).unwrap();
+        first.execute_batch("DROP TRIGGER request_hours_insert; DROP TRIGGER request_hours_delete; DROP TABLE request_hours; DELETE FROM schema_migrations WHERE version=3;").unwrap();
+        let mut second = Connection::open(&path).unwrap();
+        configure_connection(&second).unwrap();
+        let writer = first
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        writer.execute_batch(MIGRATIONS[2].sql).unwrap();
+        writer
+            .execute(
+                "INSERT INTO schema_migrations VALUES(3,'request_hour_totals','test')",
+                [],
+            )
+            .unwrap();
+        let reader = std::thread::spawn(move || run_migrations(&mut second));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        writer.commit().unwrap();
+        let result = reader.join().unwrap();
+        drop(first);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), LATEST_SCHEMA_VERSION);
+    }
 
     #[test]
     fn migrations_are_idempotent_and_configure_pragmas() {

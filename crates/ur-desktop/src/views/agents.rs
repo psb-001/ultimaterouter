@@ -174,6 +174,21 @@ fn agent_row(
     item
 }
 
+fn batch_primary<'a>(s: &'a AppState, agent: &'a AgentRowView) -> Option<&'a str> {
+    let id = agent.spec.id;
+    let changes = s.model_changes.get(id);
+    let saved = s.saved_agent_target(id);
+    let mut remaining = agent
+        .models
+        .iter()
+        .filter(|m| !changes.is_some_and(|c| c.removed.contains(m)));
+    changes
+        .and_then(|c| c.added.last())
+        .or_else(|| remaining.clone().find(|m| Some(m.as_str()) == saved))
+        .or_else(|| remaining.next())
+        .map(String::as_str)
+}
+
 fn model_list(
     s: &AppState,
     agent: &AgentRowView,
@@ -313,16 +328,8 @@ fn model_list(
     body = body.child(list);
     if (!changes.is_empty() || agent.live_route) && !s.agent_setup_pending {
         let mut actions = row().items_center().gap(8.0);
-        let saved = s
-            .saved_agent_target(id)
-            .and_then(|target| remaining.iter().copied().find(|m| m.as_str() == target));
-        if let Some(primary) = changes
-            .added
-            .last()
-            .or(saved)
-            .or_else(|| remaining.first().copied())
-        {
-            let primary = primary.clone();
+        if let Some(primary) = batch_primary(s, agent) {
+            let primary = primary.to_owned();
             actions = actions.child(kumo_primary_button(
                 k,
                 t,
@@ -1069,6 +1076,11 @@ fn details(
     t: &KumoTokens,
 ) -> El {
     let id = agent.spec.id;
+    let target = if s.model_changes.get(id).is_some_and(|c| !c.is_empty()) {
+        batch_primary(s, agent)
+    } else {
+        target
+    };
     let mut body = col().w_full().gap(8.0);
     if target.is_none() && agent.spec.supports_auto_patch {
         return body.child(
@@ -1376,6 +1388,25 @@ mod tests {
         rt.click("toggle-openai/first");
         rt.frame(0.0);
         assert!(rx.try_recv().is_err());
+        rt.click("agent-details");
+        rt.frame(0.0);
+        assert!(rt.find("agent-preview").is_some());
+        rt.click("agent-preview");
+        let BackendCommand::SetupAgent {
+            changes,
+            model,
+            dry_run,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert!(dry_run);
+        assert_eq!(model.as_deref(), Some("mel/fourth"));
+        assert_eq!(changes.added, ["groq/third", "mel/fourth"]);
+        assert_eq!(changes.removed, ["openai/first"]);
+        rt.update(|s, _| s.agent_setup_pending = false);
+        rt.frame(0.0);
         rt.click("agent-save");
         let BackendCommand::SetupAgent { changes, model, .. } = rx.try_recv().unwrap() else {
             panic!()

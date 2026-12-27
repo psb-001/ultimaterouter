@@ -40,7 +40,7 @@ pub fn read_model_list(id: &str, path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn owned_id<'a>(id: &str, entry: &'a Value) -> Option<&'a str> {
+pub(crate) fn owned_id<'a>(id: &str, entry: &'a Value) -> Option<&'a str> {
     let key = match id {
         "continue" if entry["title"].as_str()?.starts_with("Ultimate Router (") => "model",
         "factory-droid"

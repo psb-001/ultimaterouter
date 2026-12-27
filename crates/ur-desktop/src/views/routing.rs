@@ -515,21 +515,32 @@ fn build_simulator_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
         .gap(10.0)
         .items_start()
         .child(
-            col().key("sim-model-col").grow(1.5).min_w(0.0).child(
-                Field::new()
-                    .label("Requested Model / Combo")
-                    .control(
-                        TextInput::new(&s.route_sim.model_edit)
-                            .label("Requested Model")
-                            .placeholder("claude-opus-4-6(high) or coding-flagship")
-                            .width(None)
-                            .on_edit(|st: &mut AppState| &mut st.route_sim.model_edit)
-                            .build(k)
-                            .key("sim-input-model"),
-                    )
-                    .build(k)
-                    .key("sim-field-model"),
-            ).child(crate::components::target_effort(k,t,"sim-effort",&s.route_sim.model_edit.text,|st| &mut st.route_sim.model_edit)),
+            col()
+                .key("sim-model-col")
+                .grow(1.5)
+                .min_w(0.0)
+                .child(
+                    Field::new()
+                        .label("Requested Model / Combo")
+                        .control(
+                            TextInput::new(&s.route_sim.model_edit)
+                                .label("Requested Model")
+                                .placeholder("claude-opus-4-6(high) or coding-flagship")
+                                .width(None)
+                                .on_edit(|st: &mut AppState| &mut st.route_sim.model_edit)
+                                .build(k)
+                                .key("sim-input-model"),
+                        )
+                        .build(k)
+                        .key("sim-field-model"),
+                )
+                .child(crate::components::target_effort(
+                    k,
+                    t,
+                    "sim-effort",
+                    &s.route_sim.model_edit.text,
+                    |st| &mut st.route_sim.model_edit,
+                )),
         )
         .child(
             col().key("sim-tokens-col").grow(0.7).min_w(0.0).child(
@@ -1002,7 +1013,14 @@ fn build_rules_card(s: &AppState, k: &Kit, t: &KumoTokens) -> El {
                         )
                         .build(k)
                         .key("rule-add-target-field"),
-                ).child(crate::components::target_effort(k,t,"rule-effort",&s.rule_target_edit.text,|st| &mut st.rule_target_edit)),
+                )
+                .child(crate::components::target_effort(
+                    k,
+                    t,
+                    "rule-effort",
+                    &s.rule_target_edit.text,
+                    |st| &mut st.rule_target_edit,
+                )),
         )
         .child(kumo_primary_button(
             k,

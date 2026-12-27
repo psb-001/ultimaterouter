@@ -377,8 +377,8 @@ async fn handle_live_event(
                     s.timeseries = ts;
                 }
 
-                s.log_details.insert(entry.id.clone(), detail.clone());
                 if !s.logs_paused {
+                    s.log_details.insert(entry.id.clone(), detail.clone());
                     s.logs.insert(0, entry.clone());
                     if s.logs.len() > MAX_UI_LOGS {
                         let dropped = s.logs.split_off(MAX_UI_LOGS);
@@ -592,10 +592,17 @@ async fn handle_command(
 
         BackendCommand::SetAccountEffort(id, level) => {
             let key = format!("reasoning.account.{id}");
-            let saved = if level == "default" { state.storage.kv_delete(&key).map(|_| ()) } else { state.storage.kv_set(&key, &level) };
+            let saved = if level == "default" {
+                state.storage.kv_delete(&key).map(|_| ())
+            } else {
+                state.storage.kv_set(&key, &level)
+            };
             handle.update(move |s, _| {
-                if saved.is_ok() { s.account_efforts.insert(id, level); }
-                else { s.push_toast("Could not save reasoning effort", None, StatusTone::Danger); }
+                if saved.is_ok() {
+                    s.account_efforts.insert(id, level);
+                } else {
+                    s.push_toast("Could not save reasoning effort", None, StatusTone::Danger);
+                }
             });
         }
         BackendCommand::UpsertAccount(account) => {
@@ -726,17 +733,31 @@ async fn handle_command(
                 let mut limited = 0;
                 let mut reason = "Finished";
                 for target in targets {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) { reason = "Stopped"; break; }
-                    let result = crate::model_probe::probe(&client, &url, key.as_deref(), &target).await;
-                    limited = if result == "Rate limited" { limited + 1 } else { 0 };
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        reason = "Stopped";
+                        break;
+                    }
+                    let result =
+                        crate::model_probe::probe(&client, &url, key.as_deref(), &target).await;
+                    limited = if result == "Rate limited" {
+                        limited + 1
+                    } else {
+                        0
+                    };
                     handle.update(move |s, _| {
                         s.probe_results.insert(target, result);
                         s.probe_done += 1;
                         s.probe_ok += usize::from(result == "Passed");
                     });
-                    if limited >= 3 || result == "Auth failed" { reason = "Stopped: check quota or sign-in"; break; }
+                    if limited >= 3 || result == "Auth failed" {
+                        reason = "Stopped: check quota or sign-in";
+                        break;
+                    }
                 }
-                handle.update(move |s, _| { s.probe_cancel = None; s.probe_status = reason; });
+                handle.update(move |s, _| {
+                    s.probe_cancel = None;
+                    s.probe_status = reason;
+                });
             });
         }
         BackendCommand::RefreshQuotas => crate::quota::refresh(state, handle),
@@ -1022,13 +1043,24 @@ async fn handle_command(
             let base_url = state.gateway_base_url();
             let cfg = state.current_config();
             let batch = !changes.is_empty();
-            if changes.added.iter().map(String::as_str).chain(model.as_deref()).any(|target| !target.split_once('/').is_some_and(|(provider, model)| {
-                    ur_providers::configured_model_providers(&cfg.providers, |a| {
-                        state.discovered_models(a)
+            // All targets in one save share the same account and discovery snapshot.
+            let choices = ur_providers::configured_model_providers(&cfg.providers, |a| {
+                state.discovered_models(a)
+            });
+            let valid_target = |target: &str| {
+                target.split_once('/').is_some_and(|(provider, model)| {
+                    choices.iter().any(|choice| {
+                        choice.id == provider
+                            && crate::views::agents::setup_target(choice, model).is_some()
                     })
-                    .iter()
-                    .any(|choice| choice.id == provider && crate::views::agents::setup_target(choice, model).is_some())
-                }))
+                })
+            };
+            if !changes
+                .added
+                .iter()
+                .map(String::as_str)
+                .chain(model.as_deref())
+                .all(valid_target)
             {
                 handle.update(move |s, _| {
                     s.agent_setup_pending = false;
@@ -1050,11 +1082,17 @@ async fn handle_command(
             let api_key_for_detect = api_key.clone();
             let result_id = agent_id.clone();
             let result_model = model.clone();
-            let base_url = if live { format!("{base_url}/agent/{agent_id}") } else { base_url };
+            let base_url = if live {
+                format!("{base_url}/agent/{agent_id}")
+            } else {
+                base_url
+            };
 
             let res = tokio::task::spawn_blocking(move || {
                 let patch = if batch && let Some(target) = model.as_deref() {
-                    ur_agents::apply_model_changes(&agent_id, &base_url, &api_key, target, &changes)
+                    ur_agents::apply_model_changes(
+                        &agent_id, &base_url, &api_key, target, dry_run, &changes,
+                    )
                 } else {
                     apply_agent_config(&agent_id, &base_url, &api_key, model.as_deref(), dry_run)
                 };
@@ -1064,12 +1102,13 @@ async fn handle_command(
             .await;
 
             let saved_in_router = if !dry_run && matches!(&res, Ok((Ok(_), _))) {
-                result_model
-                    .as_deref()
-                    .map(|model| {
-                        save_agent_target(&state.storage, &result_id, model)?;
-                        state.storage.kv_set(&format!("desktop.live-route.{result_id}"), if live { "scoped" } else { "off" })
-                    })
+                result_model.as_deref().map(|model| {
+                    save_agent_target(&state.storage, &result_id, model)?;
+                    state.storage.kv_set(
+                        &format!("desktop.live-route.{result_id}"),
+                        if live { "scoped" } else { "off" },
+                    )
+                })
             } else {
                 None
             };
@@ -1538,18 +1577,31 @@ async fn handle_command(
                     label: format!("{} (OAuth)", spec.name),
                     ..Default::default()
                 });
-            if !label.is_empty() { account.label = label; }
+            if !label.is_empty() {
+                account.label = label;
+            }
             account.oauth_expires_at = None;
             account.oauth_refresh_token = None;
-            account.extra_headers.retain(|k,_| !k.eq_ignore_ascii_case("ChatGPT-Account-Id"));
+            account
+                .extra_headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("ChatGPT-Account-Id"));
             apply_token_to_account(&mut account, &token);
             let duplicate = state.current_config().providers.iter().any(|other| {
-                other.id != account.id && other.provider_id == provider_id &&
-                (other.oauth_access_token == account.oauth_access_token || account.extra_headers.get("ChatGPT-Account-Id").is_some_and(|id| other.extra_headers.get("ChatGPT-Account-Id") == Some(id)))
+                other.id != account.id
+                    && other.provider_id == provider_id
+                    && (other.oauth_access_token == account.oauth_access_token
+                        || account
+                            .extra_headers
+                            .get("ChatGPT-Account-Id")
+                            .is_some_and(|id| {
+                                other.extra_headers.get("ChatGPT-Account-Id") == Some(id)
+                            }))
             });
             let saved = if duplicate {
                 Err("This account is already connected. Choose a different account in the browser or reconnect the existing one.".to_string())
-            } else { save_provider_account(state, &account, *attached_external).await };
+            } else {
+                save_provider_account(state, &account, *attached_external).await
+            };
             let name = spec.name.clone();
             let snapshot = if saved.is_ok() {
                 Some(
@@ -1567,7 +1619,10 @@ async fn handle_command(
                     match saved {
                         Ok(()) => {
                             if let Some(level) = s.add_provider_modal.effort.take() {
-                                s.send_cmd(BackendCommand::SetAccountEffort(account.id.clone(), level));
+                                s.send_cmd(BackendCommand::SetAccountEffort(
+                                    account.id.clone(),
+                                    level,
+                                ));
                             }
                             s.add_provider_modal.close();
                             s.send_cmd(BackendCommand::RefreshQuotas);
@@ -1731,9 +1786,18 @@ async fn collect_snapshot(
     let mut status = state.status_snapshot();
     status.running = gateway_running;
 
-    let account_efforts = config.providers.iter().filter_map(|a| {
-        state.storage.kv_get(&format!("reasoning.account.{}", a.id)).ok().flatten().map(|level| (a.id.clone(), level))
-    }).collect();
+    let account_efforts = config
+        .providers
+        .iter()
+        .filter_map(|a| {
+            state
+                .storage
+                .kv_get(&format!("reasoning.account.{}", a.id))
+                .ok()
+                .flatten()
+                .map(|level| (a.id.clone(), level))
+        })
+        .collect();
     let discovered_models = config
         .providers
         .iter()
@@ -1776,6 +1840,9 @@ fn apply_snapshot_to_state(s: &mut AppState, snap: GatewaySnapshot, initial: boo
     s.timeseries = snap.timeseries;
     if !s.logs_paused || initial {
         s.logs = snap.logs;
+        s.log_details.retain(|id, _| {
+            s.selected_log_id.as_ref() == Some(id) || s.logs.iter().any(|log| &log.id == id)
+        });
         for (k, v) in snap.log_details {
             s.log_details.insert(k, v);
         }
@@ -1962,7 +2029,10 @@ mod tests {
         row.installed = true;
         row.configured_for_ur = true;
         let mut saved = HashMap::new();
-        saved.insert("opencode".to_string(), "workbuddy/kimi-k3.2-flash".to_string());
+        saved.insert(
+            "opencode".to_string(),
+            "workbuddy/kimi-k3.2-flash".to_string(),
+        );
         let snap = GatewaySnapshot {
             config: UltimateConfig::default(),
             revision: String::new(),
@@ -1984,7 +2054,10 @@ mod tests {
         apply_snapshot_to_state(&mut state, snap, true);
 
         assert_eq!(
-            state.saved_agent_targets.get("opencode").map(String::as_str),
+            state
+                .saved_agent_targets
+                .get("opencode")
+                .map(String::as_str),
             Some("workbuddy/kimi-k3.2-flash")
         );
         assert_eq!(state.selected_agent_id.as_deref(), Some("opencode"));

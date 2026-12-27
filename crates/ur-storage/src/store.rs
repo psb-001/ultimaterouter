@@ -652,6 +652,23 @@ impl Storage {
 
     // ── Gateway API Keys CRUD & Verification ───────────────────────────────────
 
+    pub fn has_client_keys(&self) -> UrResult<bool> {
+        self.conn
+            .lock()
+            .query_row("SELECT EXISTS(SELECT 1 FROM api_keys)", [], |r| r.get(0))
+            .map_err(map_sql_err)
+    }
+
+    pub fn api_key_spend_today(&self, id: &str) -> UrResult<f64> {
+        let start = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        self.conn.lock().query_row("SELECT COALESCE(SUM(cost_usd),0.0) FROM request_logs WHERE api_key_id=?1 AND timestamp>=?2 AND timestamp<?3",
+            params![id,format_ts(start),format_ts(start+Duration::days(1))],|r|r.get(0)).map_err(map_sql_err)
+    }
+
     /// List all issued gateway API key records ordered by `created_at DESC`.
     pub fn list_api_keys(&self) -> UrResult<Vec<ApiKeyRecord>> {
         let conn = self.conn.lock();
@@ -1361,24 +1378,21 @@ impl Storage {
             (first, keys, pts)
         };
 
-        let prefix_len = if hourly { 13 } else { 10 };
-        let start_str = format_ts(first_bucket);
-        let sql = format!(
-            "SELECT substr(timestamp, 1, {prefix_len}) AS bucket_key,
-                    COUNT(*) AS requests,
-                    SUM(CASE WHEN status_code >= 400 OR error_message IS NOT NULL THEN 1 ELSE 0 END) AS errors,
-                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
-                    COALESCE(SUM(latency_ms), 0) AS total_latency_ms
-             FROM request_logs
-             WHERE timestamp >= ?1
-             GROUP BY bucket_key"
-        );
+        // Match the indexed UTC hour keys maintained by the request log triggers.
+        let start_str = first_bucket.format("%Y-%m-%dT%H").to_string();
+        let sql = if hourly {
+            "SELECT hour, requests, errors, input_tokens, output_tokens, total_tokens,
+                    cost_usd, latency_ms
+             FROM request_hours WHERE hour >= ?1"
+        } else {
+            "SELECT substr(hour, 1, 10), SUM(requests), SUM(errors),
+                    SUM(input_tokens), SUM(output_tokens), SUM(total_tokens),
+                    SUM(cost_usd), SUM(latency_ms)
+             FROM request_hours WHERE hour >= ?1 GROUP BY 1"
+        };
 
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
         let rows = stmt
             .query_map(params![start_str], |row| {
                 Ok((
@@ -2932,6 +2946,151 @@ mod tests {
         // Old provider account was cleanly removed during sync
         assert!(store.get_provider_account("anth-1").unwrap().is_none());
         assert!(store.get_provider_account("deepseek").unwrap().is_some());
+    }
+
+    #[test]
+    fn hourly_rollup_backfills_existing_logs_and_tracks_pruning() {
+        let store = Storage::open_in_memory().unwrap();
+        // Recreate a v2 database with logs already present.
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "DROP TRIGGER request_hours_insert;
+             DROP TRIGGER request_hours_delete;
+             DROP TABLE request_hours;
+             DELETE FROM schema_migrations WHERE version = 3;",
+            )
+            .unwrap();
+        let day = Utc::now().date_naive().pred_opt().unwrap();
+        let start = day.and_hms_opt(10, 0, 0).unwrap().and_utc();
+        let mut log = sample_log("a", start, "openai", "example", 200, 100, 10, 5, 0.25, None);
+        log.error = Some("stream interrupted".into());
+        store.record_request(&log).unwrap();
+        log.error = None;
+        log.id = "b".into();
+        log.latency_ms = 200;
+        store.record_request(&log).unwrap();
+        run_migrations(&mut store.conn.lock()).unwrap();
+
+        log.timestamp += Duration::hours(1);
+        log.id = "c".into();
+        log.status_code = 500;
+        log.latency_ms = 600;
+        store.record_request(&log).unwrap();
+        assert!(store.record_request(&log).is_err());
+        let hourly = store.get_timeseries_buckets(72).unwrap();
+        let first = hourly.iter().find(|p| p.bucket_start == start).unwrap();
+        assert_eq!(
+            (first.requests, first.errors, first.avg_latency_ms),
+            (2, 1, 150.0)
+        );
+        let daily = store.get_timeseries_buckets(96).unwrap();
+        let point = daily
+            .iter()
+            .find(|p| p.bucket_start.date_naive() == day)
+            .unwrap();
+        assert_eq!(
+            (point.requests, point.errors, point.avg_latency_ms),
+            (3, 2, 300.0)
+        );
+        assert_eq!(
+            (
+                point.input_tokens,
+                point.output_tokens,
+                point.total_tokens,
+                point.cost_usd
+            ),
+            (30, 15, 570, 0.75)
+        );
+
+        store
+            .conn
+            .lock()
+            .execute("DELETE FROM request_logs WHERE id='a'", [])
+            .unwrap();
+        let hourly = store.get_timeseries_buckets(72).unwrap();
+        let first = hourly.iter().find(|p| p.bucket_start == start).unwrap();
+        assert_eq!(
+            (
+                first.requests,
+                first.errors,
+                first.avg_latency_ms,
+                first.cost_usd
+            ),
+            (1, 0, 200.0, 0.25)
+        );
+        store
+            .conn
+            .lock()
+            .execute("DELETE FROM request_logs", [])
+            .unwrap();
+        assert!(
+            store
+                .get_timeseries_buckets(96)
+                .unwrap()
+                .iter()
+                .all(|p| p.requests == 0)
+        );
+    }
+
+    /// Run with cargo test --release -p ur-storage benchmark_dashboard -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual timing benchmark using synthetic data"]
+    fn benchmark_dashboard() {
+        use std::time::Instant;
+        for size in [1_000, 10_000, 50_000] {
+            let store = Storage::open_in_memory().unwrap();
+            let now = Utc::now();
+            let mut entry = sample_log(
+                "seed", now, "openai", "example", 200, 120, 400, 80, 0.01, None,
+            );
+            for i in 0..size {
+                entry.id = i.to_string();
+                entry.timestamp = now - Duration::seconds((i * 17) % (23 * 3600));
+                store.record_request(&entry).unwrap();
+            }
+            entry.timestamp = now;
+            let mut samples = vec![];
+            for n in 0..51 {
+                entry.id = format!("bench-{n}");
+                let start = Instant::now();
+                store.record_request(&entry).unwrap();
+                let write = start.elapsed();
+                std::hint::black_box(store.get_request_log_detail(&entry.id).unwrap());
+                std::hint::black_box(store.get_usage_summary(1).unwrap());
+                let chart = Instant::now();
+                let points = store.get_timeseries_buckets(24).unwrap();
+                let elapsed = start.elapsed();
+                samples.push([
+                    write.as_nanos(),
+                    chart.elapsed().as_nanos(),
+                    elapsed.as_nanos(),
+                ]);
+                assert_eq!(
+                    points.iter().map(|p| p.requests).sum::<u64>(),
+                    size as u64 + n + 1
+                );
+            }
+            let medians = [0, 1, 2].map(|i| {
+                samples.sort_unstable_by_key(|s| s[i]);
+                samples[25][i] as f64 / 1000.0
+            });
+            println!("{size} rows, median µs [write, chart, combined]: {medians:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_same_timestamp_requests_are_counted_separately() {
+        let store = Storage::open_in_memory().unwrap();
+        let now = Utc::now();
+        for id in ["req_a", "req_b"] {
+            let entry = sample_log(id, now, "openai", "gpt-4.1", 200, 50, 100, 20, 0.01, None);
+            store.record_request(&entry).unwrap();
+        }
+        let summary = store.get_usage_summary(1).unwrap();
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_input_tokens, 200);
     }
 
     #[test]

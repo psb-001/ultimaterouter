@@ -1,5 +1,5 @@
 //! Mel's one-leg relay API, not the local MCP task runner.
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use serde_json::{Value, json};
 use ur_core::{UrError, UrResult};
@@ -89,13 +89,12 @@ pub fn collect(body: &str) -> Result<Value, String> {
     let mut thinking = String::new();
     let mut resolved = None;
     for line in body.lines().filter(|l| !l.trim().is_empty()) {
-        if line.contains("\"meta\"") || line.contains("\"router\"") {
-            if let Ok(event) = serde_json::from_str::<Value>(line)
-                && matches!(event["event"].as_str(), Some("meta" | "router"))
-                && let Some(model) = event["model"].as_str()
-            {
-                resolved = Some(model.to_owned());
-            }
+        if (line.contains("\"meta\"") || line.contains("\"router\""))
+            && let Ok(event) = serde_json::from_str::<Value>(line)
+            && matches!(event["event"].as_str(), Some("meta" | "router"))
+            && let Some(model) = event["model"].as_str()
+        {
+            resolved = Some(model.to_owned());
         }
         let Some(mut part) = chunk(line.as_bytes())? else {
             continue;
@@ -139,23 +138,27 @@ pub fn stream<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin>(
     source: S,
 ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> {
     futures::stream::unfold(
-        (source, Vec::<u8>::new(), false),
+        (source, BytesMut::new(), false),
         |(mut source, mut buf, finished)| async move {
             if finished {
                 return None;
             }
+            let mut scanned = 0;
             loop {
-                let line = if let Some(i) = buf.iter().position(|&b| b == b'\n') {
-                    buf.drain(..=i).collect::<Vec<_>>()
+                let line = if let Some(i) = buf[scanned..].iter().position(|&b| b == b'\n') {
+                    let line = buf.split_to(scanned + i + 1);
+                    scanned = 0;
+                    line
                 } else {
                     match source.next().await {
                         Some(Ok(bytes)) if buf.len() + bytes.len() <= 8 * 1024 * 1024 => {
+                            scanned = buf.len();
                             buf.extend_from_slice(&bytes);
                             continue;
                         }
                         Some(Err(e)) => return Some((Err(e), (source, buf, true))),
                         None if !buf.is_empty() => std::mem::take(&mut buf),
-                        _ => Vec::new(),
+                        _ => BytesMut::new(),
                     }
                 };
                 if !line.is_empty() && line.iter().all(u8::is_ascii_whitespace) {
@@ -180,4 +183,25 @@ pub fn stream<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin>(
             }
         },
     )
+}
+
+#[tokio::test]
+async fn relay_handles_split_and_coalesced_lines() {
+    let data =
+        "\n{\"event\":\"meta\"}\r\n{\"event\":\"token\",\"text\":\"雪\"}\n{\"event\":\"done\"}";
+    for size in [1, 8, data.len()] {
+        let source = futures::stream::iter(
+            data.as_bytes()
+                .chunks(size)
+                .map(|b| Ok(Bytes::copy_from_slice(b))),
+        );
+        let frames = stream(source).collect::<Vec<_>>().await;
+        assert_eq!(frames.len(), 2);
+        assert!(
+            std::str::from_utf8(frames[0].as_ref().unwrap())
+                .unwrap()
+                .contains('雪')
+        );
+        assert!(frames[1].as_ref().unwrap().ends_with(b"data: [DONE]\n\n"));
+    }
 }
