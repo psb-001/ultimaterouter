@@ -38,4 +38,4 @@ parking_lot = { workspace = true }
 dirs = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-sysinfo = { version = "0.39.3", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
